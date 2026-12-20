@@ -12,7 +12,7 @@
 
 在办公室的服务器上讨论过一个方案，回到本机后只记得项目名？从左上角选中服务器，打开项目，搜索标题或消息正文。想修正一条记录时，可以直接在对话中编辑，再从备份恢复。
 
-本版本由 **Yutian** 独立维护，基于 **VoidCraft** 的 [Memory Forge v4.0.0-beta.1](https://github.com/voidcraft-dev/memory-forge-rs/tree/7b1f1d604e8c949fa6d8269e5eae6c1ff71059ce)。沿用原项目名称和图标。**当前为 Windows x64 内部测试候选版，尚无公开下载包。** [原项目](https://github.com/voidcraft-dev/memory-forge-rs)的发行包与本增强版分别维护。
+本版本由 **Yutian** 独立维护，基于 **VoidCraft** 的 [Memory Forge v4.0.0-beta.1](https://github.com/voidcraft-dev/memory-forge-rs/tree/7b1f1d604e8c949fa6d8269e5eae6c1ff71059ce)。沿用原项目名称和图标。**增强版 v1.0.0 · Windows x64。发行包名为 `Memory-Forge-v1.0.0-windows-x64.zip`，尚未公开发布。** [原项目](https://github.com/voidcraft-dev/memory-forge-rs)的发行包与本增强版分别维护。
 
 ![按项目浏览远程 Codex 会话，展开其中一条回复](docs/images/sessions.png)
 

@@ -2,7 +2,14 @@
 
 本页记录 Yutian 维护的非官方增强版。增强版独立编号，源自 VoidCraft 的 [Memory Forge v4.0.0-beta.1](https://github.com/voidcraft-dev/memory-forge-rs/tree/7b1f1d604e8c949fa6d8269e5eae6c1ff71059ce)。目前没有公开发行包。
 
-## 0.1.0-beta.2 · 未发布 / Unreleased
+## v1.0.0 · 首个正式版本（待发布） / First stable version (unreleased)
+
+- 在 Windows x64 上按项目管理本机及多台 Linux 服务器的 Codex 对话，支持 SSH 按需读取、跨页搜索和只读浏览压缩记录。
+- 选中普通消息即可编辑。写入前备份，提供修改记录或整份远程会话恢复。修改历史记录不保证更新运行中的模型上下文。
+- 使用独立的增强版版本号。应用名称、图标、应用标识和数据目录保持不变，升级前请备份数据并退出旧版。
+- The first stable version brings local and SSH Codex browsing, search, guarded edits and recovery to Windows x64. Existing enhanced-edition settings remain in place.
+
+## 0.1.0-beta.2 · 内部测试 / Internal testing
 
 - Windows x64 候选包加入第三方声明及其 SHA-256 校验。构建时重映射本机路径，打包前检查主程序和内嵌 SSH 工作进程。
 - Windows packages now include third-party notices and check for private build paths in both executables.

@@ -29,7 +29,7 @@ npm run lab
 | 个人版入口与权限 | `npm run personal:check` |
 | 纯文档 | 检查链接、截图、脱敏和示例命令 |
 
-完整阶段验收使用 `npm run lab:stage`，需要额外准备 Linux 辅助程序的 `x86_64-unknown-linux-musl` 构建工具及依赖，会更新本机 Memory Forge Dev。普通贡献无需配置 WSL 或运行真实联网专项。内部打包命令 `npm run personal:package` 仅用于专门的候选验收，需要先退出个人版。现有候选包不可直接公开分发。
+完整阶段验收使用 `npm run lab:stage`，需要额外准备 Linux 辅助程序的 `x86_64-unknown-linux-musl` 构建工具及依赖，会更新本机 Memory Forge Dev。普通贡献无需配置 WSL 或运行真实联网专项。内部打包命令 `npm run personal:package` 仅用于专门的候选验收，需要先退出个人版。仅分发已经完成发行验收的版本。
 
 ## 提交改动
 

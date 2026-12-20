@@ -2,7 +2,7 @@
 
 [返回项目首页](../README.md) · [组件索引与许可全文](../THIRD_PARTY_NOTICES.txt) · [项目 MIT 许可](../LICENSE)
 
-本页记录 Windows x64 增强版 0.1.0-beta.2 源码快照的核对方法。第三方声明适用于各自的组件。上游 Memory Forge 的版权声明和 MIT 许可保持原样。
+本页记录 Windows x64 增强版 v1.0.0 源码快照的核对方法。第三方声明适用于各自的组件。上游 Memory Forge 的版权声明和 MIT 许可保持原样。
 
 ## 如何查阅
 
@@ -30,6 +30,6 @@
 3. 逐项核对包内 LICENSE、COPYING、NOTICE 和附带的声明。缺少文件的组件已在清单开头列出补充来源。当前 `react-remove-scroll-bar 2.3.8` 的 npm 包未附独立许可文件，清单采用[项目仓库的 MIT 文本](https://github.com/theKashey/react-remove-scroll-bar/blob/master/LICENSE)，首次发行前仍需核对版本对应的署名。
 4. [option-ext 0.2.0 源码](https://crates.io/api/v1/crates/option-ext/0.2.0/download)的归档校验值见清单开头及 Cargo.lock。若分发时修改该组件，须同步准备相应版本的源码和获取说明。参阅 [MPL 2.0 第 3.2 节](https://www.mozilla.org/en-US/MPL/2.0/)及 [Mozilla FAQ](https://www.mozilla.org/en-US/MPL/2.0/FAQ/)。
 5. 本次 x64 静态加载库已与 [Microsoft.Web.WebView2 1.0.3296.44](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3296.44) 内的 build/native/x64/WebView2LoaderStatic.lib 逐字节比对，摘要及该包的 LICENSE.txt、NOTICE.txt 已收录。重新构建时核对所用版本，另行核查 SQLite、Zstandard、应用图标和展示素材。Rust 绑定的许可不能替代原生加载器的分发条款。参阅 [SQLite 声明](https://www.sqlite.org/copyright.html)、[WebView2 分发说明](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution)和 [Apache 2.0 第 4 条](https://www.apache.org/licenses/LICENSE-2.0)。
-6. 从 0.1.0-beta.2 起，打包工具检查许可版本和索引引用，将 THIRD_PARTY_NOTICES.txt 纳入 ZIP 和 SHA256SUMS。发行前按实际构建再核对并解压复查。旧的内部测试 ZIP 不包含这份清单。
+6. v1.0.0 打包工具检查许可版本和索引引用，将 THIRD_PARTY_NOTICES.txt 纳入 ZIP 和 SHA256SUMS。发行前按实际构建再核对并解压复查。旧的内部测试 ZIP 不包含这份清单。
 
 依赖、编译选项或目标平台变化后重新核对。请勿将个人工具目录、缓存或本地路径写入公开清单。

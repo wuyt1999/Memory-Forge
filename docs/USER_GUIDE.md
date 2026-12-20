@@ -8,7 +8,7 @@
 
 ## 1. 选择记录来源
 
-目前尚无公开发行包。拿到受信任的候选包后，将 ZIP 解压到新的空目录，运行 `Memory Forge.exe`。请保留原版和上一版本的程序目录。系统需有 WebView2 Runtime。可在「关于」页核对「非官方增强版」及维护者信息。
+增强版 v1.0.0 适用于 Windows x64。请先核对 `Memory-Forge-v1.0.0-windows-x64.zip` 的 SHA-256 与可信来源提供的摘要，再解压到新的空目录，运行 `Memory Forge.exe`。请保留原版和上一版本的程序目录。系统需有 WebView2 Runtime。可在「关于」页核对「非官方增强版」及维护者信息。
 
 ![首次启动选择 Codex 目录及访问权限](images/welcome.png)
 

@@ -4,10 +4,18 @@ import unittest
 from pathlib import Path
 from zipfile import ZipFile
 
-from personal_package import FILES, REPO, VERSION, check_notices, check_paths, inspect_archive, validate_image
+from personal_package import ARCHIVE_NAME, FILES, REPO, VERSION, check_notices, check_paths, inspect_archive, validate_image
 
 
 class PackageTests(unittest.TestCase):
+    def test_release_version(self):
+        self.assertEqual(VERSION, "1.0.0")
+        self.assertEqual(ARCHIVE_NAME, "Memory-Forge-v1.0.0-windows-x64.zip")
+        self.assertIn(f"Memory Forge v{VERSION}", (REPO / "docs/development/PERSONAL-WINDOWS.md").read_text("utf8"))
+        data = (REPO / "THIRD_PARTY_NOTICES.txt").read_bytes()
+        with self.assertRaises(RuntimeError):
+            check_notices(data.replace(VERSION.encode(), b"11.0.0", 1))
+
     def test_private_paths(self):
         roots = [r"D:\My Lab", "E:/checkout"]
         for sample in [r"C:\Users\demo", "c:/USERS/demo", r"d:\\my Lab\\file", "E:/CHECKOUT/src"]:

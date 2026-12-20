@@ -11,6 +11,6 @@ fn main() {
     // tauri-winres takes the textual FileVersion and ProductVersion from
     // Cargo, independent of the numeric version in the merged Tauri config.
     #[cfg(all(windows, feature = "personal"))]
-    std::env::set_var("CARGO_PKG_VERSION", "0.1.0-beta.2");
+    std::env::set_var("CARGO_PKG_VERSION", "1.0.0");
     tauri_build::build()
 }

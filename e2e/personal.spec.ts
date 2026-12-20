@@ -7,7 +7,7 @@ async function start(page: Page, configured: boolean, locale = "en") {
     isolated: true,
     liveSsh: true,
     simulations: false,
-    version: "0.1.0-beta.2",
+    version: "1.0.0",
     personal: {
       configured, suggested: "X:/fixture", available: false, writable: false,
       home: configured ? "X:/missing" : null,
@@ -56,7 +56,7 @@ test("personal missing folder keeps SSH available and does not offer Dev import"
   expect(await mockCalls(page, "ssh_lab_remote")).toHaveLength(0);
   expect(await mockCalls(page, "ssh_live_trust")).toHaveLength(0);
   await page.goto("/about");
-  await expect(page.getByRole("heading", { name: "Memory Forge · v0.1.0-beta.2" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Memory Forge · v1.0.0" })).toBeVisible();
   await expect(page.getByText("Unofficial enhanced edition", { exact: true })).toBeVisible();
   await expect(page.getByText("Maintained independently by Yutian.", { exact: false })).toContainText("VoidCraft");
   await expect(page.getByRole("button", { name: "Upstream GitHub" })).toBeVisible();
@@ -68,6 +68,7 @@ test("Chinese About identifies the fork without renaming Memory Forge", async ({
   await page.setViewportSize({ width: 720, height: 620 });
   await start(page, true, "zh-CN");
   await page.goto("/about");
+  await expect(page.getByRole("heading", { name: "记忆锻造 · v1.0.0" })).toBeVisible();
   const card = page.locator("section").filter({ has: page.getByRole("heading", { level: 1 }) });
   await expect(card.getByText("Memory Forge", { exact: true })).toBeVisible();
   await expect(card.getByText("非官方增强版", { exact: true })).toBeVisible();

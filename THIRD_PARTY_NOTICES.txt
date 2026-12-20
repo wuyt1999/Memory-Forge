@@ -1,5 +1,5 @@
 Memory Forge — Third-party notices / 第三方许可说明
-Unofficial Windows x64 edition · 0.1.0-beta.2 · review snapshot
+Unofficial Windows x64 edition · 1.0.0 · review snapshot
 
 This file accompanies the source review. For the application license and
 upstream attribution, see LICENSE. License texts below apply to their

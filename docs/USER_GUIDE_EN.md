@@ -8,7 +8,7 @@ This guide covers the unofficial Windows x64 edition. The Chinese screenshots us
 
 ## 1. Choose a source
 
-There is no public release yet. If you have a trusted candidate ZIP, extract it to a new directory and start `Memory Forge.exe`. Keep the previous installation separate. Check the edition label in About. Windows needs WebView2 Runtime.
+For v1.0.0 on Windows x64, compare the SHA-256 of `Memory-Forge-v1.0.0-windows-x64.zip` with the digest from a trusted source. Extract it to a new directory and start `Memory Forge.exe`. Keep the previous installation separate. Check the edition label in About. Windows needs WebView2 Runtime.
 
 ![First launch with local access unchecked](images/welcome.png)
 

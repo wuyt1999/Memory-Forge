@@ -18,6 +18,7 @@ CONFIG = json.loads((REPO / "src-tauri/tauri.personal.conf.json").read_text("utf
 APP = "io.yutian.memoryforge"
 EXE = "Memory Forge.exe"
 VERSION = CONFIG["version"]
+ARCHIVE_NAME = f"Memory-Forge-v{VERSION}-windows-x64.zip"
 FILES = {EXE, "LICENSE", "THIRD_PARTY_NOTICES.txt", "README.md", "SHA256SUMS"}
 
 
@@ -53,7 +54,7 @@ def check_paths(data, label, roots=()):
 
 def check_notices(data):
     text = data.decode("utf-8")
-    require(VERSION in text.splitlines()[1], "Notices for different version")
+    require(f" · {VERSION} · " in text.splitlines()[1], "Notices for different version")
     require(all(f"===== Microsoft.Web.WebView2 {name} =====" in text
                 for name in ("LICENSE.txt", "NOTICE.txt")), "Missing WebView2 notices")
     index, sep, rest = text.partition("===== L001 =====")
@@ -160,7 +161,7 @@ def smoke(root, archive):
 
 def package(exe, worker):
     require(CONFIG["identifier"] == APP and CONFIG["productName"] == "Memory Forge"
-            and VERSION == "0.1.0-beta.2", "Unexpected product identity")
+            and VERSION == "1.0.0", "Unexpected product identity")
     data = exe.read_bytes()
     peer = worker.read_bytes()
     validate_image(data)
@@ -194,7 +195,7 @@ def package(exe, worker):
     for name, value in content.items():
         check_paths(value, name, roots)
     content["SHA256SUMS"] = "".join(f"{sha(value)}  {key}\n" for key, value in content.items()).encode()
-    name = f"Memory-Forge-{VERSION}-windows-x64.zip"
+    name = ARCHIVE_NAME
     with sandbox() as root:
         archive = root / name
         with ZipFile(archive, "w", ZIP_DEFLATED, compresslevel=9) as z:

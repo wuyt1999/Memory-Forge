@@ -1,6 +1,6 @@
 # 安全与隐私
 
-本说明适用于 Yutian 维护的 Memory Forge 非官方增强版 Windows x64 候选版本。首次试用建议用合成会话或副本。[按步骤操作](docs/USER_GUIDE.md#edit) · [English guide](docs/USER_GUIDE_EN.md#edit)
+本说明适用于 Yutian 维护的 Memory Forge 非官方增强版 v1.0.0（Windows x64）。首次试用建议用合成会话或副本。[按步骤操作](docs/USER_GUIDE.md#edit) · [English guide](docs/USER_GUIDE_EN.md#edit)
 
 ## 哪些数据会留下来
 

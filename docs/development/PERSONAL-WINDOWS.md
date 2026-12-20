@@ -1,6 +1,6 @@
-# Memory Forge 0.1.0-beta.2 · Windows x64
+# Memory Forge v1.0.0 · Windows x64
 
-这是由 Yutian 独立维护的 Memory Forge 非官方增强版。基于 [VoidCraft 的 Memory Forge 4.0.0-beta.1](https://github.com/voidcraft-dev/memory-forge-rs)，保留原项目 MIT 许可和署名。本包未签名，尚未公开发布。
+这是由 Yutian 独立维护的 Memory Forge 非官方增强版。基于 [VoidCraft 的 Memory Forge 4.0.0-beta.1](https://github.com/voidcraft-dev/memory-forge-rs)，保留原项目 MIT 许可和署名。本包未签名。请核对下载来源与随包提供的 SHA-256 摘要。
 
 ## 开始使用
 
