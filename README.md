@@ -6,13 +6,24 @@
 
 **非官方增强版 · 在 Windows 上管理本机和 Linux 服务器的 Codex 对话**
 
-[English](README_EN.md) · [使用教程](docs/USER_GUIDE.md) · [更新日志](CHANGELOG.md) · [数据安全](SECURITY.md) · [参与贡献](CONTRIBUTING.md)
+![Release v1.0.0](docs/badges/version.svg) ![Windows x64](docs/badges/platform.svg) [![License MIT](docs/badges/license.svg)](LICENSE)
+
+[GitHub](https://github.com/wuyt1999/memory-forge-rs) · [Gitee](https://gitee.com/wuyutian1999/memory-forge-rs) · [English](README_EN.md) · [使用教程](docs/USER_GUIDE.md) · [更新日志](CHANGELOG.md) · [数据安全](SECURITY.md) · [参与贡献](CONTRIBUTING.md)
 
 </div>
 
 在办公室的服务器上讨论过一个方案，回到本机后只记得项目名？从左上角选中服务器，打开项目，搜索标题或消息正文。想修正一条记录时，可以直接在对话中编辑，再从备份恢复。
 
-本版本由 **Yutian** 独立维护，基于 **VoidCraft** 的 [Memory Forge v4.0.0-beta.1](https://github.com/voidcraft-dev/memory-forge-rs/tree/7b1f1d604e8c949fa6d8269e5eae6c1ff71059ce)。沿用原项目名称和图标。**增强版 v1.0.0 · Windows x64**。请在[增强版发行页](https://github.com/wuyt1999/memory-forge-rs/releases)查看可用版本。Windows 免安装包名为 `Memory-Forge-v1.0.0-windows-x64.zip`。 [原项目](https://github.com/voidcraft-dev/memory-forge-rs)的发行包与本增强版分别维护。
+## 下载 Windows x64 免安装版
+
+| 下载源 | 程序包 | 完整性校验（可选） | 版本记录 |
+|---|---|---|---|
+| Gitee | **[下载 v1.0.0 ZIP](https://gitee.com/wuyutian1999/memory-forge-rs/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip)** | [SHA-256](https://gitee.com/wuyutian1999/memory-forge-rs/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip.sha256) | [全部版本](https://gitee.com/wuyutian1999/memory-forge-rs/releases) |
+| GitHub | **[下载 v1.0.0 ZIP](https://github.com/wuyt1999/memory-forge-rs/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip)** | [SHA-256](https://github.com/wuyt1999/memory-forge-rs/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip.sha256) | [全部版本](https://github.com/wuyt1999/memory-forge-rs/releases) |
+
+两站提供相同的文件。国内用户可优先选择 Gitee。下载 ZIP 后解压到新目录，运行 `Memory Forge.exe`。升级前请先退出旧版。发行页自动生成的源码包不含可执行程序。
+
+本版本由 **Yutian** 独立维护，基于 **VoidCraft** 的 [Memory Forge v4.0.0-beta.1](https://github.com/voidcraft-dev/memory-forge-rs/tree/7b1f1d604e8c949fa6d8269e5eae6c1ff71059ce)。沿用原项目名称和图标。
 
 ![按项目浏览远程 Codex 会话，展开其中一条回复](docs/images/sessions.png)
 
