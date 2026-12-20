@@ -12,7 +12,7 @@
 
 Switch between your PC and Linux servers, find a conversation by project or title, and open just the thread you need. Edit eligible messages in place and recover earlier versions from backups.
 
-**Yutian** independently maintains this edition based on [Memory Forge v4.0.0-beta.1](https://github.com/voidcraft-dev/memory-forge-rs/tree/7b1f1d604e8c949fa6d8269e5eae6c1ff71059ce) by **VoidCraft**. It retains the original name and icon. **Enhanced edition v1.0.0 for Windows x64. The archive `Memory-Forge-v1.0.0-windows-x64.zip` has not been published yet.** [Upstream releases](https://github.com/voidcraft-dev/memory-forge-rs) are maintained separately.
+**Yutian** independently maintains this edition based on [Memory Forge v4.0.0-beta.1](https://github.com/voidcraft-dev/memory-forge-rs/tree/7b1f1d604e8c949fa6d8269e5eae6c1ff71059ce) by **VoidCraft**. It retains the original name and icon. **Enhanced edition v1.0.0 for Windows x64.** Check [enhanced releases](https://github.com/wuyt1999/memory-forge-rs/releases) for the portable archive `Memory-Forge-v1.0.0-windows-x64.zip`. [Upstream releases](https://github.com/voidcraft-dev/memory-forge-rs) are maintained separately.
 
 ![Remote Codex conversations grouped by project with one reply expanded](docs/images/sessions.png)
 

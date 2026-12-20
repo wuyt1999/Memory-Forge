@@ -1,8 +1,8 @@
 # 更新日志 / Changelog
 
-本页记录 Yutian 维护的非官方增强版。增强版独立编号，源自 VoidCraft 的 [Memory Forge v4.0.0-beta.1](https://github.com/voidcraft-dev/memory-forge-rs/tree/7b1f1d604e8c949fa6d8269e5eae6c1ff71059ce)。目前没有公开发行包。
+本页记录 Yutian 维护的非官方增强版。增强版独立编号，源自 VoidCraft 的 [Memory Forge v4.0.0-beta.1](https://github.com/voidcraft-dev/memory-forge-rs/tree/7b1f1d604e8c949fa6d8269e5eae6c1ff71059ce)。
 
-## v1.0.0 · 首个正式版本（待发布） / First stable version (unreleased)
+## v1.0.0 · 首个正式版本 / First stable version
 
 - 在 Windows x64 上按项目管理本机及多台 Linux 服务器的 Codex 对话，支持 SSH 按需读取、跨页搜索和只读浏览压缩记录。
 - 选中普通消息即可编辑。写入前备份，提供修改记录或整份远程会话恢复。修改历史记录不保证更新运行中的模型上下文。
@@ -26,4 +26,4 @@
 - 编辑普通消息时校验版本，按条件同步关联副本。支持写入前备份、恢复与部分占用场景下的临时归档和取消归档。
 - 已知限制见[使用教程](docs/USER_GUIDE.md#faq)。修改历史记录不保证更新运行中的上下文或独立记忆。
 
-Windows x64 only. This internal candidate focuses on local and SSH Codex history, on-demand browsing, read-only Zstd support and guarded edits with backups. No public binary is available yet. See the [English guide](docs/USER_GUIDE_EN.md).
+Windows x64 only. This internal candidate focuses on local and SSH Codex history, on-demand browsing, read-only Zstd support and guarded edits with backups. See the [English guide](docs/USER_GUIDE_EN.md).
