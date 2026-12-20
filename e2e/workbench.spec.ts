@@ -30,6 +30,18 @@ function messageScroller(page: Page) {
   );
 }
 
+test("isolated profile marks the workspace and skips automatic updates", async ({ page }) => {
+  const seed = buildSeed();
+  seed.snapshot.isolated = true;
+  await openApp(page, seed);
+  await expect(titleBar(page).getByText("DEV · Test data")).toBeVisible();
+  expect(await mockCalls(page, "check_update")).toHaveLength(0);
+  await page.goto("/settings");
+  await expect(page.getByText(/Only synthetic Codex sessions/)).toBeVisible();
+  await expect(page.getByText("~/.codex", { exact: false })).not.toBeVisible();
+  expect(await mockCalls(page, "check_update")).toHaveLength(0);
+});
+
 test("saved edit survives switching tabs", async ({ page }) => {
   await openApp(page);
   await openSession(page, "claude::claude-1", "Question for Claude task 1");
@@ -205,6 +217,146 @@ test("reopening the app restores the last active tab", async ({ page }) => {
   await page.reload();
   await expect(page.getByText("Question for Claude task 3", { exact: true })).toBeVisible();
   await expect(tabOf(page, "Claude task 3")).toBeVisible();
+});
+
+test("Codex saves refresh the text without a reload report", async ({ page }) => {
+  await openApp(page);
+  await openSession(page, "codex::codex-0", "Question for Codex job 0");
+  await page.getByText("Question for Codex job 0", { exact: true }).dblclick();
+  await page.locator("textarea").fill("Edited Codex question");
+  await page.getByRole("button", { name: "Save Changes" }).click();
+  await expect(page.getByText("Edited Codex question", { exact: true })).toBeVisible();
+  const report = page.getByText("Read back and matched", { exact: true });
+  await expect(page.getByText("Codex reload unconfirmed")).toHaveCount(0);
+  await expect(report).toHaveCount(0);
+});
+
+test("Codex hides reload details even for a compacted message", async ({ page }) => {
+  const seed = buildSeed();
+  seed.details["codex::codex-0"].blocks[0].sourceMeta = { beforeCompaction: true };
+  await openApp(page, seed);
+  await openSession(page, "codex::codex-0", "Question for Codex job 0");
+  await page.getByText("Question for Codex job 0", { exact: true }).dblclick();
+  await page.locator("textarea").fill("Corrected");
+  await page.getByRole("button", { name: "Save Changes" }).click();
+  await expect(page.getByText("Corrected", {exact:true})).toBeVisible();
+  await expect(page.getByText("Context was compacted after this message.")).toHaveCount(0);
+});
+
+test("Codex readback failure preserves the successful save and clears on selection", async ({ page }) => {
+  await openApp(page);
+  await openSession(page, "codex::codex-0", "Question for Codex job 0");
+  await page.getByText("Question for Codex job 0", { exact: true }).dblclick();
+  await page.locator("textarea").fill("Saved once");
+  await setMockFlag(page, "failNextRead", true);
+  await page.getByRole("button", { name: "Save Changes" }).click();
+  const report = page.getByText("Saved. Readback failed. Refresh to verify.");
+  await expect(report).toBeVisible();
+  await openSession(page, "claude::claude-1", "Question for Claude task 1");
+  await expect(report).toHaveCount(0);
+  expect(await mockCalls(page, "session_edit_message")).toHaveLength(1);
+});
+
+test("Codex replies start expanded when requested and can still fold individually", async ({page}) => {
+  const seed = buildSeed();
+  Object.assign(seed.snapshot.settings as object, {foldCodexReplies:false});
+  await openApp(page, seed);
+  await openSession(page, "codex::codex-0", "Question for Codex job 0");
+  const reply = page.getByText("Answer for Codex job 0", {exact:true});
+  await expect(reply).toBeVisible();
+  await page.getByRole("button", {name:"Hide GPT reply"}).first().click();
+  await expect(reply).toHaveCount(0);
+  await page.getByRole("button", {name:"Show GPT reply"}).first().click();
+  await expect(reply).toBeVisible();
+});
+
+test("Codex timestamps only user messages, folds replies and reveals search and edit targets", async ({ page }) => {
+  const seed = buildSeed();
+  const blocks = seed.details["codex::codex-0"].blocks;
+  const stamp = "2026-01-01T00:00:00.000Z";
+  blocks[0].createdAt = stamp;
+  blocks[1].createdAt = "";
+  blocks[1].sourceMeta = { createdAt: "2026-01-01T00:00:10Z" };
+  blocks[2].createdAt = "invalid";
+  await openApp(page, seed);
+  await openSession(page, "codex::codex-0", "Question for Codex job 0");
+  const reply = page.getByText("Answer for Codex job 0", { exact: true });
+  const toggle = page.getByRole("button", { name: /Show GPT reply/ });
+  await expect(reply).toHaveCount(0);
+  await expect(toggle.locator("time")).toHaveCount(0);
+  const local = await page.evaluate((iso) => new Date(iso).toTimeString().slice(0, 8), stamp);
+  await expect(page.locator('time[datetime="' + stamp + '"]')).toContainText(local);
+  await expect(page.locator("[data-index] time")).toHaveCount(1);
+  await toggle.click();
+  await expect(reply).toBeVisible();
+  await expect(page.locator("[data-index] time")).toHaveCount(1);
+  await page.getByRole("button", { name: "Hide GPT reply" }).click();
+  await expect(reply).toHaveCount(0);
+  const search = page.getByPlaceholder("Search sessions...", { exact: true }).last();
+  await search.fill("Answer for");
+  await expect(page.locator("[data-index] mark")).toBeVisible();
+  await search.fill("");
+  await toggle.click();
+  await reply.dblclick();
+  await expect(page.locator("textarea")).toHaveValue("Answer for Codex job 0");
+});
+
+test("Codex groups multiple roots by ID and clearing a personal alias restores the native title", async ({page}) => {
+  const seed = buildSeed();
+  const [first, second, third] = seed.sessions.codex;
+  first.cwd = "C:/demo/root";
+  second.cwd = "D:/work/tree";
+  third.cwd = "C:/other";
+  first.aliasTitle = "Personal title";
+  seed.details["codex::codex-0"].aliasTitle = first.aliasTitle;
+  const project = {projectId:"one",projectName:"Sky lab",projectSource:"explicit"};
+  seed.codexMetadata = {
+    "codex-0": {...project, title:"Native title", titleSource:"index"},
+    "codex-1": project,
+    "codex-2": {...project, projectId:"two"},
+  };
+  await openApp(page,seed);
+  const folder = page.getByRole("button", {name:"Sky lab · C:/demo/root"});
+  await expect(folder).toHaveAttribute("title", "C:/demo/root\nD:/work/tree");
+  await expect(page.getByRole("button", {name:"Sky lab · C:/other"})).toBeVisible();
+  await folder.click();
+  await expect(rowOf(page,"codex::codex-1")).toHaveCount(0);
+  await folder.click();
+  await openSession(page,"codex::codex-0","Question for Codex job 0");
+  await page.locator('button[title*="ID: codex-0"]').first().click();
+  const alias = page.locator('input[value="Personal title"]');
+  await alias.fill("");
+  await page.keyboard.press("Enter");
+  await expect(rowOf(page,"codex::codex-0")).toContainText("Native title");
+});
+
+test("local Codex Zstd stays read-only across selection and reply expansion", async ({page}) => {
+  const seed = buildSeed();
+  const key = "sessions/demo.jsonl.zst";
+  const item = seed.sessions.codex[0];
+  Object.assign(item, {sessionKey:key, sourceLabel:"Zstd", editable:false});
+  const detail = seed.details["codex::codex-0"];
+  detail.sessionKey = key;
+  detail.commands = {};
+  for (const block of detail.blocks) {
+    block.editable = false;
+    block.editTarget = "";
+  }
+  seed.details[`codex::${key}`] = detail;
+  await openApp(page, seed);
+  const row = rowOf(page, `codex::${key}`);
+  await expect(row).toContainText("Zstd");
+  await row.click();
+  await expect(page.getByText("Zstd · Read-only", {exact:true})).toBeVisible();
+  await expect(page.locator("footer")).toContainText("Read-only");
+  await page.getByText("Question for Codex job 0", {exact:true}).dblclick();
+  await page.getByRole("button", {name:"Show GPT reply"}).click();
+  await page.getByText("Answer for Codex job 0", {exact:true}).dblclick();
+  await expect(page.locator("textarea")).toHaveCount(0);
+  await openSession(page, "codex::codex-1", "Question for Codex job 1");
+  await page.getByText("Question for Codex job 1", {exact:true}).dblclick();
+  await expect(page.locator("textarea")).toBeVisible();
+  expect(await mockCalls(page, "session_edit_message")).toHaveLength(0);
 });
 
 test("safe-write badge follows the platform of the open session", async ({ page }) => {

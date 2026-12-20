@@ -3,6 +3,7 @@ import type { Page } from "@playwright/test";
 const NOW = Date.UTC(2026, 10, 22, 8, 0, 0);
 
 type MockSession = {
+  sourceLabel?: string;
   platform: string;
   sessionKey: string;
   sessionId: string;
@@ -38,6 +39,10 @@ type MockDetail = {
 };
 
 export type MockSeed = {
+  codexMetadata?: Record<string, unknown>;
+  sourceSeeds?: Record<string, MockSeed>;
+  offline?: boolean;
+  editDelayMs?: number;
   snapshot: Record<string, unknown>;
   sessions: Record<string, MockSession[]>;
   details: Record<string, MockDetail>;
@@ -162,6 +167,8 @@ export function buildSeed(overrides: Partial<MockSeed> = {}): MockSeed {
     closeToTrayOnClose: true,
     launchOnStartup: false,
     reduceMotion: true,
+    foldCodexReplies: true,
+    hideUntitledRemote: true,
     claudeHome: null,
     codexHome: null,
     codexProjectRoot: null,
@@ -232,135 +239,295 @@ export function buildSeed(overrides: Partial<MockSeed> = {}): MockSeed {
 
 function mockBackendScript(seed: MockSeed) {
   const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value));
-  const store = {
-    ...clone(seed),
-    archived: {} as Record<string, boolean>,
-    favorites: {} as Record<string, boolean>,
-    editLogs: {} as Record<string, Array<Record<string, unknown>>>,
-    failNextEdit: false,
-  };
-  const calls: Array<{ cmd: string; args: Record<string, unknown> }> = [];
-  let nextLogId = 1;
-  const keyOf = (platform: unknown, sessionKey: unknown) => `${platform}::${sessionKey}`;
-  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  function backend(data: MockSeed) {
+    const store = {
+      ...clone(data),
+      archived: {} as Record<string, boolean>,
+      favorites: {} as Record<string, boolean>,
+      editLogs: {} as Record<string, Array<Record<string, unknown>>>,
+      failNextEdit: false,
+      failNextRead: false,
+    };
+    let nextLogId = 1;
+    const keyOf = (platform: unknown, sessionKey: unknown) => `${platform}::${sessionKey}`;
+    const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-  const findBlock = (args: Record<string, unknown>, editTarget: unknown) => {
-    const detail = store.details[keyOf(args.platform, args.sessionKey)];
-    const target = detail?.blocks.find((b) => b.editTarget === editTarget);
-    if (!target) throw new Error(`message ${String(editTarget)} not found`);
-    return target;
-  };
-
-  const pushLog = (args: Record<string, unknown>, editTarget: string, oldContent: string, newContent: string) => {
-    const key = keyOf(args.platform, args.sessionKey);
-    store.editLogs[key] = [
-      {
-        id: nextLogId++,
-        editTarget,
-        oldContent,
-        newContent,
-        createdAt: new Date().toISOString(),
-      },
-      ...(store.editLogs[key] ?? []),
-    ];
-  };
-
-  const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
-    app_bootstrap: () => store.snapshot,
-    app_settings_set: (args) => {
-      const settings = store.snapshot.settings as Record<string, unknown>;
-      store.snapshot = {
-        ...store.snapshot,
-        settings: { ...settings, ...(args.patch as Record<string, unknown>) },
-      };
-      return store.snapshot;
-    },
-    check_update: () => ({
-      hasUpdate: false,
-      currentVersion: store.snapshot.version,
-      latestVersion: store.snapshot.version,
-      releaseUrl: "",
-      releaseNotes: "",
-      publishedAt: "",
-    }),
-    dashboard_summary: () => store.dashboard,
-    list_editor_targets: () => [],
-    session_list: (args) => {
-      const query = typeof args.query === "string" ? args.query.toLowerCase() : "";
-      const list = (store.sessions[String(args.platform)] ?? [])
-        .filter((s) => Boolean(store.archived[keyOf(s.platform, s.sessionKey)]) === Boolean(args.showArchived))
-        .filter((s) => !query || `${s.displayTitle} ${s.preview}`.toLowerCase().includes(query));
-      const offset = Number(args.offset ?? 0);
-      const limit = Number(args.limit ?? 60);
-      return {
-        total: list.length,
-        items: list.slice(offset, offset + limit).map((s) => ({
-          ...s,
-          favorite: Boolean(store.favorites[keyOf(s.platform, s.sessionKey)]),
-        })),
-        searchIndex: { supported: false, running: false, indexed: 0, total: 0 },
-      };
-    },
-    session_detail: async (args) => {
-      const key = keyOf(args.platform, args.sessionKey);
-      const delay = store.detailDelayMs[key];
-      if (delay) await wait(delay);
-      const detail = store.details[key];
-      if (!detail) throw new Error(`session ${key} not found`);
-      return clone(detail);
-    },
-    session_edit_log: (args) => clone(store.editLogs[keyOf(args.platform, args.sessionKey)] ?? []),
-    session_edit_message: (args) => {
-      if (store.failNextEdit) {
-        store.failNextEdit = false;
-        throw new Error("This message changed on disk after it was loaded. Reload the session and try again.");
-      }
-      const target = findBlock(args, args.messageId);
-      const oldContent = target.content;
-      target.content = String(args.content);
-      pushLog(args, target.editTarget, oldContent, target.content);
-      return null;
-    },
-    session_erase_messages: (args) => {
-      const targets = args.targets as Array<{ editTarget: string }>;
-      for (const item of targets) {
-        const target = findBlock(args, item.editTarget);
-        pushLog(args, target.editTarget, target.content, "");
-        target.content = "";
-      }
-      return { erased: targets.length, total: targets.length, error: null };
-    },
-    session_restore_message: (args) => {
-      const logs = store.editLogs[keyOf(args.platform, args.sessionKey)] ?? [];
-      const entry = logs.find((log) => log.id === args.editLogId);
-      if (!entry) throw new Error("edit log not found");
-      const target = findBlock(args, entry.editTarget);
-      pushLog(args, target.editTarget, target.content, String(entry.oldContent));
-      target.content = String(entry.oldContent);
-      return null;
-    },
-    session_toggle_flag: (args) => {
-      const key = keyOf(args.platform, args.sessionKey);
-      const bucket = args.flag === "archived" ? store.archived : store.favorites;
-      bucket[key] = !bucket[key];
-      return bucket[key];
-    },
-    session_set_alias: (args) => {
+    const findBlock = (args: Record<string, unknown>, editTarget: unknown) => {
       const detail = store.details[keyOf(args.platform, args.sessionKey)];
-      if (detail) detail.aliasTitle = String(args.title ?? "");
-      return { platform: args.platform, sessionKey: args.sessionKey, title: args.title };
-    },
-    prompt_list: () => clone(store.prompts),
-    launch_session_terminal: () => {
-      throw new Error("no external terminal in tests");
-    },
-  };
+      const target = detail?.blocks.find((b) => b.editTarget === editTarget);
+      if (!target) throw new Error(`message ${String(editTarget)} not found`);
+      return target;
+    };
 
-  (window as unknown as Record<string, unknown>).__mock = { calls, store };
+    const pushLog = (args: Record<string, unknown>, editTarget: string, oldContent: string, newContent: string) => {
+      const key = keyOf(args.platform, args.sessionKey);
+      store.editLogs[key] = [
+        {
+          id: nextLogId++,
+          editTarget,
+          oldContent,
+          newContent,
+          createdAt: new Date().toISOString(),
+        },
+        ...(store.editLogs[key] ?? []),
+      ];
+    };
+
+    const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
+      app_bootstrap: () => clone(store.snapshot),
+      app_settings_set: (args) => {
+        const settings = store.snapshot.settings as Record<string, unknown>;
+        store.snapshot = {
+          ...store.snapshot,
+          settings: { ...settings, ...(args.patch as Record<string, unknown>) },
+        };
+        return clone(store.snapshot);
+      },
+      check_update: () => ({
+        hasUpdate: false,
+        currentVersion: store.snapshot.version,
+        latestVersion: store.snapshot.version,
+        releaseUrl: "",
+        releaseNotes: "",
+        publishedAt: "",
+      }),
+      dashboard_summary: () => store.dashboard,
+      list_editor_targets: () => [],
+      session_list: async (args) => {
+        if (store.offline) {
+          throw new Error("Mock connection lost");
+        }
+        const query = typeof args.query === "string" ? args.query.toLowerCase() : "";
+        const list = (store.sessions[String(args.platform)] ?? [])
+          .filter((s) => Boolean(store.archived[keyOf(s.platform, s.sessionKey)]) === Boolean(args.showArchived))
+          .filter((s) => !query || `${s.displayTitle} ${s.preview}`.toLowerCase().includes(query));
+        const offset = Number(args.offset ?? 0);
+        const limit = Number(args.limit ?? 60);
+        return {
+          codexMetadata: args.platform === "codex" ? store.codexMetadata : undefined,
+          total: list.length,
+          items: list.slice(offset, offset + limit).map((s) => ({
+            ...s,
+            favorite: Boolean(store.favorites[keyOf(s.platform, s.sessionKey)]),
+          })),
+          searchIndex: { supported: false, running: false, indexed: 0, total: 0 },
+        };
+      },
+      session_detail: async (args) => {
+        if (store.failNextRead) {
+          store.failNextRead = false;
+          throw new Error("Simulated read failure");
+        }
+        const key = keyOf(args.platform, args.sessionKey);
+        const delay = store.detailDelayMs[key];
+        const detail = store.details[key];
+        const result = detail && clone(detail);
+        if (delay) {
+          await wait(delay);
+        }
+        if (!detail) throw new Error(`session ${key} not found`);
+        return result;
+      },
+      session_edit_log: (args) => clone(store.editLogs[keyOf(args.platform, args.sessionKey)] ?? []),
+      session_edit_message: async (args) => {
+        if (store.editDelayMs) {
+          await wait(store.editDelayMs);
+        }
+        if (store.failNextEdit) {
+          store.failNextEdit = false;
+          throw new Error("This message changed on disk after it was loaded. Reload the session and try again.");
+        }
+        const target = findBlock(args, args.messageId);
+        const oldContent = target.content;
+        target.content = String(args.content);
+        pushLog(args, target.editTarget, oldContent, target.content);
+        return null;
+      },
+      session_erase_messages: (args) => {
+        const targets = args.targets as Array<{ editTarget: string }>;
+        for (const item of targets) {
+          const target = findBlock(args, item.editTarget);
+          pushLog(args, target.editTarget, target.content, "");
+          target.content = "";
+        }
+        return { erased: targets.length, total: targets.length, error: null };
+      },
+      session_restore_message: (args) => {
+        const logs = store.editLogs[keyOf(args.platform, args.sessionKey)] ?? [];
+        const entry = logs.find((log) => log.id === args.editLogId);
+        if (!entry) throw new Error("edit log not found");
+        const target = findBlock(args, entry.editTarget);
+        pushLog(args, target.editTarget, target.content, String(entry.oldContent));
+        target.content = String(entry.oldContent);
+        return null;
+      },
+      session_toggle_flag: (args) => {
+        const key = keyOf(args.platform, args.sessionKey);
+        const bucket = args.flag === "archived" ? store.archived : store.favorites;
+        bucket[key] = !bucket[key];
+        return bucket[key];
+      },
+      session_set_alias: (args) => {
+        const detail = store.details[keyOf(args.platform, args.sessionKey)];
+        if (detail) detail.aliasTitle = String(args.title ?? "");
+        return { platform: args.platform, sessionKey: args.sessionKey, title: args.title };
+      },
+      prompt_list: () => clone(store.prompts),
+      launch_session_terminal: () => {
+        throw new Error("no external terminal in tests");
+      },
+    };
+
+    return { handlers, store };
+  }
+
+  const calls: MockCall[] = [];
+  const local = backend(seed);
+  if (seed.snapshot.personal) {
+    local.handlers.personal_access = ({ home, writable }) => {
+      local.store.snapshot.personal = {
+        configured: true, suggested: "X:/fixture", home, writable, available: Boolean(home),
+      };
+    };
+  }
+  const hosts = new Map([["local", local]]);
+  for (const [id, data] of Object.entries(seed.sourceSeeds ?? {})) {
+    hosts.set(id, backend(data));
+  }
+  interface Profile { id: string; revision: number; label: string; sshAlias: string; codexHome: string | null }
+  const profiles = new Map<string, Profile>();
+  let serial = 0;
+  const builtins = clone((seed.snapshot.sources ?? []) as unknown[]);
+  function catalog() {
+    local.store.snapshot.sources = [
+      ...builtins,
+      ...Array.from(profiles.values(), ({ id, label }) => ({
+        id, label, kind: "ssh", localTools: false, canEdit: false,
+        canBrowse: hosts.has(id), canManageMetadata: hosts.has(id),
+      })),
+    ];
+  }
+  function saveProfile(args: Record<string, unknown>) {
+    const input = args.input as Pick<Profile, "label" | "sshAlias" | "codexHome">;
+    const previous = profiles.get(String(args.id));
+    if (args.id && previous?.revision !== args.revision) {
+      return Promise.reject("SSH_PROFILE_CONFLICT");
+    }
+    if (Array.from(profiles.values()).some((p) => p.id !== args.id &&
+      (p.label === input.label || (p.sshAlias === input.sshAlias && p.codexHome === input.codexHome)))) {
+      return Promise.reject("SSH_PROFILE_DUPLICATE");
+    }
+    const same = previous && previous.sshAlias === input.sshAlias && previous.codexHome === input.codexHome;
+    if (previous && !same) {
+      hosts.delete(previous.id);
+      profiles.delete(previous.id);
+    }
+    const next = {
+      ...input,
+      id: same ? previous.id : `ssh-demo-${++serial}`,
+      revision: same ? previous.revision + 1 : 1,
+    };
+    profiles.set(next.id, next);
+    catalog();
+    return next;
+  }
+  function simulate(args: Record<string, unknown>) {
+    const id = String(args.id);
+    const profile = profiles.get(id);
+    if (!profile || profile.revision !== args.revision) {
+      return Promise.reject("SSH_PROFILE_CONFLICT");
+    }
+    if (args.action === "disconnect") {
+      hosts.delete(id);
+    } else if (args.scenario !== "success") {
+      if (args.action === "connect" && args.scenario === "interrupted") {
+        hosts.delete(id);
+        catalog();
+      }
+      const code = args.scenario === "authentication" ? "AUTH" : String(args.scenario).toUpperCase();
+      return Promise.reject(`SSH_LAB_${code}`);
+    } else if (args.action === "connect") {
+      const host = backend(seed);
+      host.store.sessions.codex = host.store.sessions.codex.slice(0, 2);
+      for (const session of host.store.sessions.codex) {
+        session.displayTitle = `${profile.label} · ${session.sessionKey}`;
+        const key = `codex::${session.sessionKey}`;
+        const detail = host.store.details[key];
+        detail.title = session.displayTitle;
+        detail.blocks[0].content = `Simulation ${id}`;
+        host.store.detailDelayMs[key] = 450;
+      }
+      hosts.set(id, host);
+    }
+    catalog();
+    return null;
+  }
+  if (seed.snapshot.isolated) {
+    local.handlers.ssh_profile_list = () => clone(Array.from(profiles.values()));
+    local.handlers.ssh_profile_create = saveProfile;
+    local.handlers.ssh_profile_update = saveProfile;
+    local.handlers.ssh_profile_delete = (args) => {
+      const id = String(args.id);
+      if (profiles.get(id)?.revision !== args.revision) {
+        return Promise.reject("SSH_PROFILE_CONFLICT");
+      }
+      profiles.delete(id);
+      hosts.delete(id);
+      catalog();
+      return null;
+    };
+    local.handlers.ssh_lab_control = simulate;
+    if (seed.snapshot.liveSsh ?? seed.snapshot.sshLab) {
+      type Direct = import("../src/features/sources/use-direct-profiles").DirectProfile;
+      const direct = new Map<string, Direct>();
+      let nextDirect = 0;
+      const saveDirect = (id: string, input: Omit<Direct, "id" | "revision">) => {
+        const duplicate = [...direct.values()].some(
+          (item) => item.id !== id && item.label === input.label
+        );
+        if (duplicate) {
+          throw new Error("SSH_DIRECT_DUPLICATE");
+        }
+        const revision = (direct.get(id)?.revision ?? 0) + 1;
+        direct.set(id, { ...input, id, revision });
+      };
+      local.handlers.ssh_direct_profiles = (args) => {
+        const { op, id, revision, input } = args.request as {
+          op: string;
+          id: string;
+          revision: number;
+          input: Omit<Direct, "id" | "revision">;
+        };
+        if (op === "list") {
+          return clone([...direct.values()]);
+        }
+        if (op !== "create" && direct.get(id)?.revision !== revision) {
+          throw new Error("SSH_DIRECT_CONFLICT");
+        }
+        if (op === "delete") {
+          direct.delete(id);
+        } else {
+          saveDirect(op === "create" ? `ssh-direct-demo-${++nextDirect}` : id, input);
+        }
+        return clone([...direct.values()]);
+      };
+      local.handlers.ssh_lab_remote = () => ({
+        version: 1, sourceId: "ssh-lab-a", generation: null, phase: "disabled", error: null, data: null,
+      });
+    }
+  }
+  (window as unknown as Record<string, unknown>).__mock = { calls, store: local.store, hosts };
   (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
     invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
       calls.push({ cmd, args: clone(args ?? {}) });
-      const handler = handlers[cmd];
+      const host = hosts.get(String(args?.sourceId ?? "local"));
+      if (!host) {
+        throw new Error("Unknown source");
+      }
+      const handler = host.handlers[cmd];
+      if (cmd === "session_list" && String(args?.sourceId).startsWith("ssh-demo-")) {
+        await new Promise((resolve) => setTimeout(resolve, 350));
+      }
       return handler ? handler(args ?? {}) : null;
     },
     transformCallback: () => 0,
@@ -383,12 +550,18 @@ export function mockCalls(page: Page, cmd?: string): Promise<MockCall[]> {
   }, cmd);
 }
 
-export function setMockFlag(page: Page, flag: "failNextEdit", value: boolean) {
+export function setMockFlag(page: Page, flag: "failNextEdit" | "failNextRead", value: boolean, sourceId = "local") {
   return page.evaluate(
-    ([name, next]) => {
-      const store = (window as unknown as { __mock: { store: Record<string, unknown> } }).__mock.store;
-      store[name as string] = next;
+    ([name, next, id]) => {
+      const { hosts } = (window as unknown as {
+        __mock: { hosts: Map<string, { store: Record<string, unknown> }> };
+      }).__mock;
+      const host = hosts.get(id);
+      if (!host) {
+        throw new Error("Missing mock host");
+      }
+      host.store[name] = next;
     },
-    [flag, value] as const
+    [flag, value, sourceId] as const
   );
 }
