@@ -1,0 +1,19 @@
+[package]
+name = "memory-forge-remote-cache"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+memory-forge-ssh-profile = { path = "../ssh-profile" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+thiserror = "2"
+uuid = { version = "1", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

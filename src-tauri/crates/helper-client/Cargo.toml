@@ -1,0 +1,13 @@
+[package]
+name = "memory-forge-helper-client"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+sha2 = "0.10"
+base64 = "0.22"
+memory-forge-remote-protocol = { path = "../remote-protocol" }
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }

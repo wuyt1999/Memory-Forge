@@ -1,0 +1,22 @@
+[package]
+name = "memory-forge-remote-helper"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[[bin]]
+name = "mf-helper"
+path = "src/main.rs"
+
+[dependencies]
+memory-forge-remote-protocol = { path = "../remote-protocol" }
+memory-forge-session-core = { path = "../session-core" }
+base64 = "0.22"
+sha2 = "0.10"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+tempfile = "3"

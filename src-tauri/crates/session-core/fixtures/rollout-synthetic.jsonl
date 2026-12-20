@@ -1,0 +1,8 @@
+{"type":"session_meta","payload":{"id":"synthetic-thread","cwd":"/甲/团队/花园","parent_thread_id":"parent","agent_nickname":"Mint"}}
+{"type":"response_item","timestamp":"2026-01-01T00:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"薄荷需要浇水吗？🌱"}]}}
+{"type":"event_msg","payload":{"type":"user_message","message":"薄荷需要浇水吗？🌱"}}
+{"type":"response_item","payload":{"type":"reasoning","summary":[{"text":"检查盆土"}]}}
+{"type":"response_item","payload":{"type":"function_call","call_id":"fixture-1","name":"moisture","arguments":"{}"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"fixture-1","output":"dry"}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"先检查表土。"}]}}
+{"type":"event_msg","payload":{"type":"agent_message","message":"先检查表土。"}}
