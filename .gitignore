@@ -8,6 +8,9 @@ pnpm-debug.log*
 lerna-debug.log*
 
 .env
+.env.*
+!.env.example
+!.env.*.example
 node_modules
 dist
 dist-ssr
@@ -28,3 +31,74 @@ dist-ssr
 # Playwright
 test-results/
 playwright-report/
+blob-report/
+coverage/
+
+# Local Memory Forge profiles, backups and SQLite sidecars
+/.memory-forge-lab-v1/
+/.memory-forge-ssh-lab-v1/
+/dev.memoryforge.sshlab/
+/Memory Forge SSH Lab.exe
+/Memory Forge SSH Lab.exe.previous
+/Memory Forge SSH Lab.lnk
+/MemoryForge-Lab/
+/scripts/__pycache__/
+/Memory Forge Dev.exe
+/Memory Forge Dev.exe.previous
+/Memory Forge Dev.lnk
+/dev.memoryforge.lab/
+session-backups/
+.memory-forge-backups/
+memory-forge.db
+/profiles.sqlite
+**/remote/profiles.sqlite
+**/ssh-direct/profiles.sqlite
+**/transport/preview-v1/
+**/transport/profile-v1/
+**/transport/trust-v1/
+**/transport/live-v1/
+**/transport/lab-direct-v1/
+**/remote/ssh-direct-????????-????-????-????-????????????/cache/
+**/remote/ssh-lab-a/cache/
+**/remote/ssh-lab-b/cache/
+**/remote/ssh-????????-????-????-????-????????????/
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+
+# Private Codex data accidentally copied to the checkout root
+/.codex/auth.json
+/.codex/sessions/
+/.codex/archived_sessions/
+/.codex/session_index.jsonl
+/.codex/state_*.sqlite
+/.codex/thread_history_*.sqlite
+
+# Local application and SSH files accidentally copied into the checkout
+/.ssh/
+/io.yutian.memoryforge/
+/id_rsa
+/id_ed25519
+/id_ecdsa
+/known_hosts
+/*.ppk
+/*.pfx
+/*.p12
+/*.pem
+!/*.example.pem
+/.codex/config.toml
+/.codex/history.jsonl
+/.codex/logs_*.sqlite
+/.codex/sqlite/
+/auth.json
+/session_index.jsonl
+/rollout-*.jsonl
+/rollout-*.jsonl.zst
+/state_*.sqlite
+/thread_history_*.sqlite
+/Memory Forge.exe
+/Memory-Forge-*-windows-x64.zip
+/Memory-Forge-*-windows-x64.zip.sha256
