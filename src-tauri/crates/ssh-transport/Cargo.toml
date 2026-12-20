@@ -1,0 +1,33 @@
+[package]
+name = "memory-forge-ssh"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+live-only = []
+offline-tests = []
+lab-b = []
+
+[dependencies]
+memory-forge-remote-protocol = { path = "../remote-protocol" }
+memory-forge-helper-client = { path = "../helper-client" }
+memory-forge-remote-cache = { path = "../remote-cache" }
+zstd = "0.13"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+memory-forge-session-core = { path = "../session-core" }
+memory-forge-ssh-profile = { path = "../ssh-profile" }
+russh-sftp = "4"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "process", "rt", "sync", "time"] }
+
+[target.'cfg(windows)'.dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+memory-forge-windows-file-guard = { path = "../windows-file-guard" }
+
+[dev-dependencies]
+memory-forge-helper-package = { path = "../helper-package" }
+tempfile = "3"
