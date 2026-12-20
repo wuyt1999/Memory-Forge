@@ -1,11 +1,15 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use rusqlite::{params, Connection, OpenFlags};
-use serde_json::{json, Value};
+use serde_json::Value;
+use memory_forge_session_core::codex::{
+    self as parser, codex_agent_metadata, codex_message_role, codex_message_text_parts,
+    codex_reasoning_text, should_include_response_message, CodexAgentMetadata, SummaryData,
+};
 
 use crate::database::{
     CachedSessionSummary, SessionContentEntry, SessionContentIndex, SessionSummaryCache,
@@ -13,153 +17,146 @@ use crate::database::{
 
 use super::safe_write::{splice_changed_strings, JsonlEditor, LineChange};
 use super::{
-    build_commands, content_entries_to_matches, push_bounded_index_entry, tool_text_from_str,
-    tool_text_from_value, visit_bounded_jsonl_lines, ContentMatch, PlatformAdapter,
-    SessionAgentGroup, SessionDetail, SessionKey, SessionListItem, SessionListResult,
-    TimelineBlock, ToolCallBlock, MAX_INDEX_SOURCE_LINE_BYTES,
+    build_commands, content_entries_to_matches, push_bounded_index_entry, visit_bounded_jsonl_lines,
+    ContentMatch, PlatformAdapter, SessionDetail, SessionKey, SessionListItem, SessionListResult,
+    MAX_INDEX_SOURCE_LINE_BYTES,
 };
 
+pub(crate) mod metadata;
+mod packed;
+
+pub(super) fn home(settings: &crate::settings::AppSettings, user: &Path) -> PathBuf {
+    settings.codex_home.as_ref().map(PathBuf::from)
+        .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+        .unwrap_or_else(|| user.join(".codex"))
+}
+#[cfg(test)]
+mod packed_tests;
+#[cfg(test)]
+mod reload_tests;
+#[cfg(test)]
+mod edit_tests;
+use packed::is_packed;
+
 pub struct CodexPlatform {
+    #[cfg(feature = "personal")]
+    pub(super) grant_write: bool,
+    #[cfg(feature = "personal")]
+    pub(super) revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    native_archives: Vec<PathBuf>,
+    lab: Option<crate::lab::Lab>,
     sessions_root: PathBuf,
     project_root: Option<PathBuf>,
 }
 
-#[derive(Clone)]
-struct SummaryData {
-    session_id: String,
-    cwd: String,
-    preview: String,
-    agent: Option<CodexAgentMetadata>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct CodexAgentMetadata {
-    parent_session_id: Option<String>,
-    depth: Option<i32>,
-    nickname: Option<String>,
-    role: Option<String>,
-    path: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-struct CodexTextPart {
-    content_index: usize,
-    field_name: String,
-    content_type: String,
-    text: String,
+fn fallback_id(path: &Path) -> &str {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown");
+    if is_packed(path) { stem.trim_end_matches(".jsonl") } else { stem }
 }
 
 impl CodexPlatform {
     pub fn new(codex_home: PathBuf, project_root: Option<PathBuf>) -> Self {
         Self {
+            #[cfg(feature = "personal")]
+            grant_write: false,
+            #[cfg(feature = "personal")]
+            revoked: Default::default(),
+            native_archives: Vec::new(),
+            lab: None,
             sessions_root: codex_home.join("sessions"),
             project_root,
         }
     }
 
+    pub fn for_lab(lab: crate::lab::Lab) -> Self {
+        Self {
+            sessions_root: lab.home.join("sessions"),
+            project_root: None,
+            #[cfg(feature = "personal")]
+            grant_write: false,
+            #[cfg(feature = "personal")]
+            revoked: Default::default(),
+            native_archives: Vec::new(),
+            lab: Some(lab),
+        }
+    }
+
+    fn can_edit(&self) -> bool {
+        #[cfg(feature = "personal")]
+        if !self.grant_write || self.revoked.load(std::sync::atomic::Ordering::Acquire) { return false; }
+        self.lab
+            .as_ref()
+            .and_then(|lab| lab.mock_info.as_ref())
+            .is_none_or(|info| info.can_edit)
+    }
+
+    fn key(&self, path: &Path) -> String {
+        self.lab.as_ref().map_or_else(|| encode_path_key(path), |lab| lab.key(path))
+    }
+
+    fn resolve(&self, key: &str) -> Result<PathBuf, String> {
+        #[cfg(feature = "personal")]
+        if self.revoked.load(std::sync::atomic::Ordering::Acquire) { return Err("LOCAL_ACCESS_DENIED".into()); }
+        match &self.lab {
+            Some(lab) => lab.resolve_path(key),
+            None => {
+                let path = PathBuf::from(key);
+                #[cfg(feature = "personal")]
+                crate::personal::check_record(self.sessions_root.parent().ok_or("Missing root")?, &path, false)?;
+                if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    return Err("Unavailable Codex recording. Refresh the list.".into());
+                }
+                let real = path.canonicalize().map_err(|e| e.to_string())?;
+                let active = self.sessions_root.canonicalize().is_ok_and(|root| real.starts_with(root));
+                if !(active || self.is_archived(&real)) || !real.is_file()
+                    || is_packed(&path) != is_packed(&real)
+                    || !(is_packed(&real) || real.extension().is_some_and(|e| e == "jsonl"))
+                    || (is_packed(&real) && real.with_extension("").exists())
+                {
+                    return Err("Unavailable Codex recording. Refresh the list.".into());
+                }
+                Ok(real)
+            }
+        }
+    }
+
+    fn archive_root(&self) -> PathBuf {
+        self.sessions_root.with_file_name("archived_sessions")
+    }
+
+    fn is_archived(&self, path: &Path) -> bool {
+        self.lab.is_none() && self.archive_root().canonicalize().is_ok_and(|root|
+            path.canonicalize().is_ok_and(|p| p.starts_with(root)))
+    }
+
+    fn writable(&self, path: &Path) -> bool {
+        self.can_edit() && !is_packed(path) && !self.is_archived(path)
+    }
+
+    fn session_files(&self) -> Vec<PathBuf> {
+        if let Some(lab) = &self.lab {
+            return lab.session_files();
+        }
+        let mut entries = Vec::new();
+        collect_jsonl_recursive(&self.sessions_root, &mut entries);
+        entries.extend(self.native_archives.iter().cloned());
+        entries
+    }
+
     fn read_jsonl(&self, path: &Path) -> Vec<Value> {
         let raw = fs::read_to_string(path).unwrap_or_default();
-        raw.lines()
-            .filter(|line| !line.trim().is_empty())
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .collect()
+        parser::rows(&raw).filter_map(Result::ok).collect()
     }
 
     fn scan_summary(&self, path: &Path) -> SummaryData {
-        let mut session_id = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("unknown")
-            .to_string();
-        let mut cwd = String::new();
-        let mut preview = String::new();
-        let mut agent = None;
-        let mut saw_session_meta = false;
-        let mut parsed_lines = 0usize;
-        let mut found_session_id = false;
-
-        let Ok(file) = File::open(path) else {
-            return SummaryData {
-                session_id,
-                cwd,
-                preview,
-                agent,
-            };
-        };
-        let reader = BufReader::new(file);
-
-        for line in reader.lines() {
-            let Ok(line) = line else { continue };
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            parsed_lines += 1;
-
-            let Some(payload) = parsed.get("payload") else {
-                continue;
-            };
-
-            saw_session_meta |= parsed.get("type").and_then(Value::as_str) == Some("session_meta")
-                || payload.get("type").and_then(Value::as_str) == Some("session_meta");
-            if agent.is_none() {
-                agent = codex_agent_metadata(payload);
-            }
-
-            if !found_session_id {
-                if let Some(id) = payload.get("id").and_then(Value::as_str) {
-                    session_id = id.to_string();
-                    found_session_id = true;
-                }
-            }
-            if cwd.is_empty() {
-                cwd = payload
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-            }
-            if preview.is_empty() {
-                match payload.get("type").and_then(Value::as_str) {
-                    Some("user_message") | Some("agent_message") => {
-                        preview = payload
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .chars()
-                            .take(120)
-                            .collect();
-                    }
-                    Some("message") => {
-                        if let Some(role) = codex_message_role(payload) {
-                            for part in codex_message_text_parts(payload) {
-                                if should_include_response_message(role, &part.text) {
-                                    preview = part.text.chars().take(120).collect();
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            if !cwd.is_empty()
-                && !preview.is_empty()
-                && (saw_session_meta || agent.is_some() || parsed_lines >= 256)
-            {
-                break;
-            }
+        if is_packed(path) {
+            return packed::prefix(path)
+                .map(|reader| parser::scan_summary(reader, fallback_id(path)))
+                .unwrap_or_else(|_| parser::scan_summary(std::io::empty(), fallback_id(path)));
         }
-
-        SummaryData {
-            session_id,
-            cwd,
-            preview,
-            agent,
+        match File::open(path) {
+            Ok(file) => parser::scan_summary(BufReader::new(file), fallback_id(path)),
+            Err(_) => parser::scan_summary(std::io::empty(), fallback_id(path)),
         }
     }
 
@@ -169,6 +166,9 @@ impl CodexPlatform {
         session_key: &str,
         cache: Option<&SessionSummaryCache<'_>>,
     ) -> SummaryData {
+        if packed::sample(path) {
+            return self.scan_summary(path);
+        }
         let Some(cache) = cache else {
             return self.scan_summary(path);
         };
@@ -176,7 +176,9 @@ impl CodexPlatform {
             return self.scan_summary(path);
         };
 
-        if let Some(cached) = cache.get("codex", session_key, &fingerprint) {
+        if let Some(cached) = cache.get("codex", session_key, &fingerprint)
+            .filter(|row| !row.preview.trim_start().starts_with("# AGENTS.md instructions"))
+        {
             return SummaryData {
                 session_id: cached.session_id,
                 cwd: cached.cwd,
@@ -198,6 +200,9 @@ impl CodexPlatform {
     }
 
     fn scan_agent_metadata(&self, path: &Path) -> Option<CodexAgentMetadata> {
+        if is_packed(path) {
+            return self.scan_summary(path).agent;
+        }
         let file = File::open(path).ok()?;
         for line in BufReader::new(file).lines().map_while(Result::ok) {
             let Ok(parsed) = serde_json::from_str::<Value>(line.trim()) else {
@@ -219,168 +224,6 @@ impl CodexPlatform {
         None
     }
 
-    fn thread_id(&self, lines: &[Value], path: &Path) -> String {
-        for line in lines {
-            if let Some(id) = line
-                .get("payload")
-                .and_then(|payload| payload.get("id"))
-                .and_then(Value::as_str)
-            {
-                return id.to_string();
-            }
-        }
-
-        path.file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("unknown")
-            .to_string()
-    }
-
-    fn cwd(&self, lines: &[Value]) -> String {
-        for line in lines {
-            if let Some(cwd) = line
-                .get("payload")
-                .and_then(|payload| payload.get("cwd"))
-                .and_then(Value::as_str)
-            {
-                return cwd.to_string();
-            }
-        }
-        String::new()
-    }
-
-    fn blocks(&self, lines: &[Value], file_key: &str) -> Vec<TimelineBlock> {
-        let mut blocks = Vec::new();
-        let mut pending_tool_calls = Vec::new();
-        let response_message_signatures = collect_response_message_signatures(lines);
-
-        for (line_index, line) in lines.iter().enumerate() {
-            let Some(payload) = line.get("payload") else {
-                continue;
-            };
-            let block_start = blocks.len();
-            let timestamp = line
-                .get("timestamp")
-                .or_else(|| payload.get("timestamp"))
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-
-            match payload
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-            {
-                "message" => {
-                    if let Some(role) = codex_message_role(payload) {
-                        for part in codex_message_text_parts(payload) {
-                            if !should_include_response_message(role, &part.text) {
-                                continue;
-                            }
-
-                            let block = TimelineBlock {
-                                id: format!("{line_index}:{}:{role}", part.content_index),
-                                role: role.to_string(),
-                                content: part.text,
-                                editable: true,
-                                edit_target: format!(
-                                    "{file_key}::{line_index}::{}::{}",
-                                    part.content_index, part.field_name
-                                ),
-                                source_meta: json!({
-                                    "lineIndex": line_index,
-                                    "contentIndex": part.content_index,
-                                    "payloadType": "message",
-                                    "contentType": part.content_type,
-                                }),
-                                tool_calls: Vec::new(),
-                            };
-                            push_codex_block(&mut blocks, &mut pending_tool_calls, block);
-                        }
-                    }
-                }
-                "reasoning" => {
-                    if let Some(block) = codex_reasoning_to_block(payload, line_index) {
-                        blocks.push(block);
-                    }
-                }
-                "user_message" => {
-                    let content = payload
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    if response_message_signatures.contains(&("user".to_string(), content.clone()))
-                    {
-                        continue;
-                    }
-
-                    let block = TimelineBlock {
-                        id: format!("{line_index}:user"),
-                        role: "user".to_string(),
-                        content,
-                        editable: true,
-                        edit_target: format!("{file_key}::{line_index}"),
-                        source_meta: json!({ "lineIndex": line_index }),
-                        tool_calls: Vec::new(),
-                    };
-                    push_codex_block(&mut blocks, &mut pending_tool_calls, block);
-                }
-                "agent_message" => {
-                    let content = payload
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    if response_message_signatures
-                        .contains(&("assistant".to_string(), content.clone()))
-                    {
-                        continue;
-                    }
-
-                    let block = TimelineBlock {
-                        id: format!("{line_index}:assistant"),
-                        role: "assistant".to_string(),
-                        content,
-                        editable: true,
-                        edit_target: format!("{file_key}::{line_index}"),
-                        source_meta: json!({ "lineIndex": line_index }),
-                        tool_calls: Vec::new(),
-                    };
-                    push_codex_block(&mut blocks, &mut pending_tool_calls, block);
-                }
-                "function_call" => {
-                    let tool_call = codex_function_call_to_block(payload, line_index);
-                    push_codex_tool_call(&mut pending_tool_calls, tool_call);
-                }
-                "function_call_output" => {
-                    let tool_call = codex_function_output_to_block(payload, line_index);
-                    push_codex_tool_call(&mut pending_tool_calls, tool_call);
-                }
-                _ => {}
-            }
-
-            if let Some(timestamp) = &timestamp {
-                for block in &mut blocks[block_start..] {
-                    if let Some(meta) = block.source_meta.as_object_mut() {
-                        meta.insert("createdAt".to_string(), json!(timestamp));
-                    }
-                }
-            }
-        }
-
-        if !pending_tool_calls.is_empty() {
-            if let Some(last_assistant) = blocks
-                .iter_mut()
-                .rev()
-                .find(|block| block.role == "assistant")
-            {
-                last_assistant.tool_calls.append(&mut pending_tool_calls);
-            }
-        }
-
-        blocks
-    }
-
     fn includes_project_cwd(&self, cwd: &str) -> bool {
         let Some(project_root) = &self.project_root else {
             return true;
@@ -393,69 +236,17 @@ impl CodexPlatform {
         let mut indexed_bytes = 0usize;
         let mut msg_index = 0usize;
 
+        let Ok(path) = self.resolve(session_key) else {
+            return entries;
+        };
         let _ = visit_bounded_jsonl_lines(
-            Path::new(session_key),
+            &path,
             MAX_INDEX_SOURCE_LINE_BYTES,
             |raw_line| {
                 let Ok(line) = serde_json::from_slice::<Value>(raw_line) else {
                     return true;
                 };
-                let Some(payload) = line.get("payload") else {
-                    return true;
-                };
-                let msg_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
-                let role = match msg_type {
-                    "message" => match codex_message_role(payload) {
-                        Some(role) => role,
-                        None => return true,
-                    },
-                    "reasoning" => "thinking",
-                    "user_message" => "user",
-                    "agent_message" => "assistant",
-                    "function_call"
-                    | "function_call_output"
-                    | "custom_tool_call"
-                    | "custom_tool_call_output"
-                    | "web_search_call"
-                    | "web_search_end"
-                    | "patch_apply_end" => "assistant",
-                    _ => return true,
-                };
-                let mut texts = Vec::new();
-
-                if msg_type == "message" {
-                    for part in codex_message_text_parts(payload) {
-                        if should_include_response_message(role, &part.text) {
-                            texts.push(part.text);
-                        }
-                    }
-                } else if msg_type == "reasoning" {
-                    if let Some(text) = codex_reasoning_text(payload) {
-                        texts.push(text);
-                    }
-                } else if let Some(text) = payload.get("message").and_then(Value::as_str) {
-                    texts.push(text.to_string());
-                }
-                if let Some(name) = payload.get("name").and_then(Value::as_str) {
-                    texts.push(name.to_string());
-                }
-                if let Some(output) = payload.get("output").and_then(Value::as_str) {
-                    texts.push(output.to_string());
-                }
-                if let Some(stdout) = payload.get("stdout").and_then(Value::as_str) {
-                    texts.push(stdout.to_string());
-                }
-                if let Some(stderr) = payload.get("stderr").and_then(Value::as_str) {
-                    texts.push(stderr.to_string());
-                }
-                if let Some(args) = payload.get("arguments") {
-                    texts.push(args.to_string());
-                }
-                if let Some(input) = payload.get("input") {
-                    texts.push(input.to_string());
-                }
-
-                let entry = SessionContentEntry::joined_text(msg_index, role, texts);
+                let Some(entry) = search_entry(&line, msg_index) else { return true; };
                 msg_index += 1;
                 push_bounded_index_entry(&mut entries, &mut indexed_bytes, entry)
             },
@@ -465,182 +256,86 @@ impl CodexPlatform {
     }
 }
 
-fn push_codex_block(
-    blocks: &mut Vec<TimelineBlock>,
-    pending_tool_calls: &mut Vec<ToolCallBlock>,
-    mut block: TimelineBlock,
-) {
-    if block.role == "assistant" {
-        block.tool_calls.append(pending_tool_calls);
-    } else if !pending_tool_calls.is_empty() {
-        if let Some(last_assistant) = blocks
-            .iter_mut()
-            .rev()
-            .find(|block| block.role == "assistant")
-        {
-            last_assistant.tool_calls.append(pending_tool_calls);
-        }
-    }
-    blocks.push(block);
-}
-
-fn push_codex_tool_call(pending_tool_calls: &mut Vec<ToolCallBlock>, tool_call: ToolCallBlock) {
-    if let Some(existing) = pending_tool_calls
-        .iter_mut()
-        .find(|pending| pending.id == tool_call.id)
-    {
-        merge_codex_tool_call(existing, tool_call);
-    } else {
-        pending_tool_calls.push(tool_call);
-    }
-}
-
-fn merge_codex_tool_call(existing: &mut ToolCallBlock, incoming: ToolCallBlock) {
-    if existing.name == "function_call_output" && incoming.name != "function_call_output" {
-        existing.name = incoming.name;
-    }
-
-    if existing.kind == "function_call_output" && incoming.kind != "function_call_output" {
-        existing.kind = incoming.kind;
-    }
-
-    if incoming.input.is_some() {
-        existing.input = incoming.input;
-    }
-    if incoming.output.is_some() {
-        existing.output = incoming.output;
-    }
-    if incoming.error.is_some() {
-        existing.error = incoming.error;
-    }
-    if incoming.started_at.is_some() {
-        existing.started_at = incoming.started_at;
-    }
-    if incoming.ended_at.is_some() {
-        existing.ended_at = incoming.ended_at;
-    }
-
-    existing.status = if existing.error.is_some() {
-        "error".to_string()
-    } else if existing.output.is_some() {
-        "completed".to_string()
-    } else {
-        "requested".to_string()
+fn search_entry(line: &Value, msg_index: usize) -> Option<SessionContentEntry> {
+    let payload = line.get("payload")?;
+    let msg_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
+    let role = match msg_type {
+        "message" => codex_message_role(payload)?,
+        "reasoning" => "thinking",
+        "user_message" => "user",
+        "agent_message" => "assistant",
+        "function_call"
+        | "function_call_output"
+        | "custom_tool_call"
+        | "custom_tool_call_output"
+        | "web_search_call"
+        | "web_search_end"
+        | "patch_apply_end" => "assistant",
+        _ => return None,
     };
+    let mut texts = Vec::new();
 
-    existing.source_meta =
-        merge_codex_tool_source_meta(&existing.source_meta, &incoming.source_meta);
-}
-
-fn merge_codex_tool_source_meta(left: &Value, right: &Value) -> Value {
-    let mut line_indices = Vec::new();
-    for value in [left, right] {
-        if let Some(line_index) = value.get("lineIndex").and_then(Value::as_u64) {
-            line_indices.push(line_index);
-        }
-        if let Some(items) = value.get("lineIndices").and_then(Value::as_array) {
-            for item in items {
-                if let Some(line_index) = item.as_u64() {
-                    line_indices.push(line_index);
-                }
+    if msg_type == "message" {
+        for part in codex_message_text_parts(payload) {
+            if should_include_response_message(role, &part.text) {
+                texts.push(part.text);
             }
         }
+    } else if msg_type == "reasoning" {
+        if let Some(text) = codex_reasoning_text(payload) {
+            texts.push(text);
+        }
+    } else if let Some(text) = payload.get("message").and_then(Value::as_str) {
+        if !should_include_response_message(role, text) {
+            return None;
+        }
+        texts.push(text.to_string());
     }
-    line_indices.sort_unstable();
-    line_indices.dedup();
-
-    json!({
-        "payloadType": "function_call",
-        "lineIndices": line_indices,
-    })
-}
-
-fn codex_function_call_to_block(payload: &Value, line_index: usize) -> ToolCallBlock {
-    ToolCallBlock {
-        id: payload
-            .get("call_id")
-            .or_else(|| payload.get("id"))
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("{line_index}:function_call")),
-        name: payload
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("function_call")
-            .to_string(),
-        kind: "function_call".to_string(),
-        status: "requested".to_string(),
-        input: payload
-            .get("arguments")
-            .or_else(|| payload.get("input"))
-            .and_then(|value| tool_text_from_value(value, 8192)),
-        output: None,
-        error: None,
-        started_at: payload
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .map(ToString::to_string),
-        ended_at: None,
-        source_meta: json!({
-            "lineIndex": line_index,
-            "payloadType": "function_call",
-        }),
+    if let Some(name) = payload.get("name").and_then(Value::as_str) {
+        texts.push(name.to_string());
     }
-}
-
-fn codex_function_output_to_block(payload: &Value, line_index: usize) -> ToolCallBlock {
-    ToolCallBlock {
-        id: payload
-            .get("call_id")
-            .or_else(|| payload.get("id"))
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("{line_index}:function_call_output")),
-        name: payload
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("function_call_output")
-            .to_string(),
-        kind: "function_call_output".to_string(),
-        status: "completed".to_string(),
-        input: None,
-        output: payload.get("output").and_then(|value| {
-            value
-                .as_str()
-                .and_then(|text| tool_text_from_str(text, 32768))
-                .or_else(|| tool_text_from_value(value, 32768))
-        }),
-        error: payload
-            .get("error")
-            .and_then(|value| tool_text_from_value(value, 8192)),
-        started_at: None,
-        ended_at: payload
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .map(ToString::to_string),
-        source_meta: json!({
-            "lineIndex": line_index,
-            "payloadType": "function_call_output",
-        }),
+    if let Some(output) = payload.get("output").and_then(Value::as_str) {
+        texts.push(output.to_string());
     }
+    if let Some(stdout) = payload.get("stdout").and_then(Value::as_str) {
+        texts.push(stdout.to_string());
+    }
+    if let Some(stderr) = payload.get("stderr").and_then(Value::as_str) {
+        texts.push(stderr.to_string());
+    }
+    if let Some(args) = payload.get("arguments") {
+        texts.push(args.to_string());
+    }
+    if let Some(input) = payload.get("input") {
+        texts.push(input.to_string());
+    }
+
+    (!texts.is_empty()).then(|| SessionContentEntry::joined_text(msg_index, role, texts))
 }
 
 impl PlatformAdapter for CodexPlatform {
+    fn include_native_archives(&mut self) -> Vec<String> {
+        if self.lab.is_some() { return Vec::new(); }
+        let root = self.archive_root();
+        self.native_archives.clear();
+        collect_jsonl_recursive(&root, &mut self.native_archives);
+        self.native_archives.iter().map(|p| self.key(p)).collect()
+    }
+
     fn list_sessions(
         &self,
         alias_map: &HashMap<String, String>,
         limit: Option<usize>,
         offset: usize,
     ) -> SessionListResult {
-        if !self.sessions_root.exists() {
+        if self.native_archives.is_empty() && !self.sessions_root.exists() {
             return SessionListResult {
                 total: 0,
                 items: Vec::new(),
             };
         }
 
-        let mut entries = Vec::new();
-        collect_jsonl_recursive(&self.sessions_root, &mut entries);
+        let mut entries = self.session_files();
         entries.sort_by(|a, b| modified_nanos(b).cmp(&modified_nanos(a)));
 
         if self.project_root.is_none() {
@@ -687,15 +382,14 @@ impl PlatformAdapter for CodexPlatform {
         offset: usize,
         cache: Option<&SessionSummaryCache<'_>>,
     ) -> SessionListResult {
-        if !self.sessions_root.exists() {
+        if self.native_archives.is_empty() && !self.sessions_root.exists() {
             return SessionListResult {
                 total: 0,
                 items: Vec::new(),
             };
         }
 
-        let mut entries = Vec::new();
-        collect_jsonl_recursive(&self.sessions_root, &mut entries);
+        let mut entries = self.session_files();
         entries.sort_by(|a, b| modified_nanos(b).cmp(&modified_nanos(a)));
 
         if self.project_root.is_none() {
@@ -736,19 +430,18 @@ impl PlatformAdapter for CodexPlatform {
     }
 
     fn list_session_keys(&self) -> Option<Vec<SessionKey>> {
-        if !self.sessions_root.exists() || self.project_root.is_some() {
+        if (self.native_archives.is_empty() && !self.sessions_root.exists()) || self.project_root.is_some() {
             return None;
         }
 
-        let mut entries = Vec::new();
-        collect_jsonl_recursive(&self.sessions_root, &mut entries);
+        let entries = self.session_files();
         Some(
             entries
                 .into_iter()
                 .map(|path| {
                     let summary = self.scan_summary(&path);
                     SessionKey {
-                        key: encode_path_key(&path),
+                        key: self.key(&path),
                         sort_key: modified_nanos(&path) as i128,
                         session_id: summary.session_id,
                         parent_session_id: summary
@@ -766,8 +459,8 @@ impl PlatformAdapter for CodexPlatform {
         alias_map: &HashMap<String, String>,
         cache: Option<&SessionSummaryCache<'_>>,
     ) -> Option<SessionListItem> {
-        let path = Path::new(session_key);
-        if !path.exists() {
+        let path = &self.resolve(session_key).ok()?;
+        if !packed::sample(path) && !path.exists() {
             return None;
         }
         let item = self.session_item(path, alias_map, cache);
@@ -782,34 +475,64 @@ impl PlatformAdapter for CodexPlatform {
         session_key: &str,
         alias_map: &HashMap<String, String>,
     ) -> Result<SessionDetail, String> {
-        let path = Path::new(session_key);
-        let lines = self.read_jsonl(path);
-        let thread_id = self.thread_id(&lines, path);
-        let alias = alias_map.get(session_key).cloned().unwrap_or_default();
+        self.read_selection(session_key, alias_map, &|| false)
+    }
 
-        Ok(SessionDetail {
-            platform: "codex".to_string(),
-            session_key: session_key.to_string(),
-            session_id: thread_id.clone(),
-            title: if alias.is_empty() {
-                thread_id.clone()
-            } else {
-                alias.clone()
-            },
-            alias_title: alias,
-            cwd: self.cwd(&lines),
-            commands: build_commands("codex", &thread_id),
-            blocks: self.blocks(&lines, session_key),
-        })
+    fn read_selection(
+        &self,
+        session_key: &str,
+        alias_map: &HashMap<String, String>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<SessionDetail, String> {
+        let path = &self.resolve(session_key)?;
+        let alias = alias_map.get(session_key).cloned().unwrap_or_default();
+        if is_packed(path) {
+            return packed::detail(path, session_key, alias, cancelled);
+        }
+        let lines = self.read_jsonl(path);
+        let mut detail = parser::detail(&lines, session_key, fallback_id(path), alias);
+        // A later compaction may replay replacement history instead of this
+        // message. Expose only the boundary, never copy the summary to the UI.
+        if let Some(boundary) = lines.iter().rposition(|row| row["type"] == "compacted") {
+            for block in &mut detail.blocks {
+                if block.source_meta["lineIndex"].as_u64().is_some_and(|i| i < boundary as u64) {
+                    block.source_meta["beforeCompaction"] = Value::Bool(true);
+                }
+            }
+        }
+        if !self.writable(path) {
+            for block in &mut detail.blocks {
+                block.editable = false;
+                if self.lab.is_none() {
+                    block.edit_target.clear();
+                }
+            }
+        }
+        if !cfg!(feature = "personal") && self.lab.is_none() && !self.is_archived(path) {
+            detail.commands = build_commands("codex", &detail.session_id);
+        }
+        Ok(detail)
     }
 
     fn update_message(&self, edit_target: &str, new_content: &str) -> Result<String, String> {
+        self.update_message_checked(edit_target, new_content, None)
+    }
+
+    fn update_message_checked(
+        &self,
+        edit_target: &str,
+        new_content: &str,
+        expected: Option<&str>,
+    ) -> Result<String, String> {
         let parts: Vec<&str> = edit_target.split("::").collect();
         if parts.len() != 2 && parts.len() != 4 {
             return Err(format!("Invalid edit target: {edit_target}"));
         }
 
-        let path = Path::new(parts[0]);
+        let path = &self.resolve(parts[0])?;
+        if !self.writable(path) {
+            return Err("Read-only session source".into());
+        }
         let line_index: usize = parts[1]
             .parse()
             .map_err(|error| format!("Invalid line index: {error}"))?;
@@ -840,54 +563,35 @@ impl PlatformAdapter for CodexPlatform {
                 let role = match payload.get("type").and_then(Value::as_str) {
                     Some("user_message") => "user",
                     Some("agent_message") => "assistant",
-                    _ => "",
-                }
-                .to_string();
-                let old_content = payload
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
+                    _ => return Err("Invalid Codex event target".into()),
+                };
+                let old = payload.get("message").and_then(Value::as_str)
+                    .ok_or("Missing Codex message text")?.to_owned();
                 payload["message"] = Value::String(new_content.to_string());
-                return Ok((old_content, role, ordinal));
+                return Ok((old, role.to_owned(), ordinal));
             }
 
             if payload.get("type").and_then(Value::as_str) != Some("message") {
                 return Err("Edit target does not point to a Codex message".to_string());
             }
-            let role = payload
-                .get("role")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-
-            let old_content = if field_name == "content" {
-                let Some(content) = payload.get_mut("content") else {
-                    return Err("Missing message content".to_string());
-                };
-                let old = content.as_str().unwrap_or_default().to_string();
-                *content = Value::String(new_content.to_string());
-                old
+            let role = codex_message_role(payload).ok_or("Invalid Codex role")?.to_owned();
+            let part = codex_message_text_parts(payload).into_iter()
+                .find(|part| part.content_index == content_index && part.field_name == field_name)
+                .ok_or("Invalid Codex text target")?;
+            let old_content = part.text;
+            if field_name == "content" {
+                payload["content"] = Value::String(new_content.to_owned());
             } else {
-                let Some(items) = payload.get_mut("content").and_then(Value::as_array_mut) else {
-                    return Err("Message content is not an array".to_string());
-                };
-                let Some(item) = items.get_mut(content_index) else {
-                    return Err("Content index out of range".to_string());
-                };
-                let old = item
-                    .get(field_name)
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                item[field_name] = Value::String(new_content.to_string());
-                old
-            };
-
+                payload["content"][content_index]["text"] = Value::String(new_content.to_owned());
+            }
             Ok((old_content, role, ordinal))
         })?;
 
-        sync_mirrored_messages(
+        if expected.is_some_and(|value| value != old_content) {
+            return Err(crate::session_service::STALE_MESSAGE_ERROR.into());
+        }
+
+        let mirrors = sync_mirrored_messages(
             &mut editor,
             &parsed_lines,
             line_index,
@@ -896,6 +600,24 @@ impl PlatformAdapter for CodexPlatform {
             new_content,
         )?;
 
+        let ordinals: Vec<_> = ordinal.into_iter()
+            .chain(mirrors.iter().filter_map(|(_, value)| *value))
+            .collect();
+        let first_user = role == "user" && !parsed_lines[..line_index].iter().any(|&index| {
+            if mirrors.iter().any(|(raw, _)| *raw == index) { return false; }
+            let Some(line) = editor.line(index) else { return false };
+            if !line.contains("user") { return false; }
+            let Ok(row) = serde_json::from_str::<Value>(line) else { return false };
+            let payload = &row["payload"];
+            match payload["type"].as_str() {
+                Some("message") if codex_message_role(payload) == Some("user") =>
+                    codex_message_text_parts(payload).iter().any(|part|
+                        should_include_response_message("user", &part.text)),
+                Some("user_message") => payload["message"].as_str()
+                    .is_some_and(|text| should_include_response_message("user", text)),
+                _ => false,
+            }
+        });
         let thread_id = parsed_lines
             .first()
             .and_then(|first| editor.line(*first))
@@ -908,13 +630,23 @@ impl PlatformAdapter for CodexPlatform {
         let changes = editor.changes();
         let history_edit = thread_id.as_deref().map(|thread_id| CodexHistoryEdit {
             thread_id,
-            ordinal,
+            ordinals: &ordinals,
+            first_user,
             role: &role,
             old_content: &old_content,
             new_content,
             changes: &changes,
         });
 
+        if let Some(lab) = self.lab.as_ref().filter(|lab| lab.mock_info.is_some()) {
+            let root = lab.home.parent().ok_or("Missing mock source directory")?;
+            crate::lab::check_profile(root)?;
+            editor.commit_with_root(Some(&root.join("session-backups")))?;
+            return Ok(old_content);
+        }
+
+        #[cfg(feature = "personal")]
+        if !self.can_edit() { return Err("LOCAL_ACCESS_DENIED".into()); }
         match (self.sessions_root.parent(), history_edit) {
             (Some(codex_home), Some(history_edit)) => {
                 commit_with_codex_history(codex_home, &history_edit, || editor.commit())?;
@@ -937,7 +669,11 @@ impl PlatformAdapter for CodexPlatform {
         let Some(index) = index else {
             return false;
         };
-        let path = Path::new(session_key);
+        let Ok(path) = self.resolve(session_key) else {
+            return false;
+        };
+        if is_packed(&path) { return false; }
+        let path = path.as_path();
         let Some(fingerprint) = SessionSummaryCache::fingerprint(path) else {
             return false;
         };
@@ -955,9 +691,13 @@ impl PlatformAdapter for CodexPlatform {
         session_key: &str,
         index: Option<&SessionContentIndex<'_>>,
     ) -> bool {
+        let Ok(path) = self.resolve(session_key) else {
+            return false;
+        };
+        if is_packed(&path) { return false; }
         let (Some(index), Some(fingerprint)) = (
             index,
-            SessionSummaryCache::fingerprint(Path::new(session_key)),
+            SessionSummaryCache::fingerprint(&path),
         ) else {
             return false;
         };
@@ -970,6 +710,8 @@ impl PlatformAdapter for CodexPlatform {
             return vec![];
         }
 
+        let Ok(path) = self.resolve(session_key) else { return vec![]; };
+        if is_packed(&path) { return packed::search(&path, &needle); }
         content_entries_to_matches(self.searchable_content_entries(session_key), &needle)
     }
 
@@ -987,7 +729,9 @@ impl PlatformAdapter for CodexPlatform {
         let Some(index) = index else {
             return self.content_search(session_key, &needle);
         };
-        let path = Path::new(session_key);
+        let Ok(path) = self.resolve(session_key) else { return vec![] };
+        if is_packed(&path) { return packed::search(&path, &needle); }
+        let path = path.as_path();
         let Some(fingerprint) = SessionSummaryCache::fingerprint(path) else {
             return self.content_search(session_key, &needle);
         };
@@ -1000,154 +744,6 @@ impl PlatformAdapter for CodexPlatform {
         let matches = content_entries_to_matches(entries.clone(), &needle);
         let _ = index.replace("codex", session_key, &fingerprint, &entries);
         matches
-    }
-}
-
-fn collect_response_message_signatures(lines: &[Value]) -> HashSet<(String, String)> {
-    let mut signatures = HashSet::new();
-
-    for line in lines {
-        let Some(payload) = line.get("payload") else {
-            continue;
-        };
-        if payload.get("type").and_then(Value::as_str) != Some("message") {
-            continue;
-        }
-        let Some(role) = codex_message_role(payload) else {
-            continue;
-        };
-        for part in codex_message_text_parts(payload) {
-            if should_include_response_message(role, &part.text) {
-                signatures.insert((role.to_string(), part.text));
-            }
-        }
-    }
-
-    signatures
-}
-
-fn codex_message_role(payload: &Value) -> Option<&str> {
-    match payload.get("role").and_then(Value::as_str) {
-        Some("user") => Some("user"),
-        Some("assistant") => Some("assistant"),
-        _ => None,
-    }
-}
-
-fn codex_message_text_parts(payload: &Value) -> Vec<CodexTextPart> {
-    let Some(content) = payload.get("content") else {
-        return Vec::new();
-    };
-
-    if let Some(text) = content.as_str() {
-        return vec![CodexTextPart {
-            content_index: 0,
-            field_name: "content".to_string(),
-            content_type: "text".to_string(),
-            text: text.to_string(),
-        }];
-    }
-
-    let Some(items) = content.as_array() else {
-        return Vec::new();
-    };
-
-    items
-        .iter()
-        .enumerate()
-        .filter_map(|(content_index, item)| {
-            let text = item.get("text").and_then(Value::as_str)?;
-            Some(CodexTextPart {
-                content_index,
-                field_name: "text".to_string(),
-                content_type: item
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("text")
-                    .to_string(),
-                text: text.to_string(),
-            })
-        })
-        .collect()
-}
-
-fn should_include_response_message(role: &str, text: &str) -> bool {
-    role != "user" || !is_internal_codex_user_message(text)
-}
-
-fn is_internal_codex_user_message(text: &str) -> bool {
-    let trimmed = text.trim_start();
-    trimmed.starts_with("<environment_context>")
-        || trimmed.starts_with(
-            "The following is the Codex agent history whose request action you are assessing.",
-        )
-        || trimmed.starts_with(
-            "The following is the Codex agent history added since your last approval assessment.",
-        )
-}
-
-fn codex_reasoning_to_block(payload: &Value, line_index: usize) -> Option<TimelineBlock> {
-    let content = codex_reasoning_text(payload)?;
-
-    Some(TimelineBlock {
-        id: format!("{line_index}:reasoning"),
-        role: "thinking".to_string(),
-        content,
-        editable: false,
-        edit_target: String::new(),
-        source_meta: json!({
-            "lineIndex": line_index,
-            "payloadType": "reasoning",
-            "encrypted": payload.get("encrypted_content").and_then(Value::as_str).is_some(),
-        }),
-        tool_calls: Vec::new(),
-    })
-}
-
-fn codex_reasoning_text(payload: &Value) -> Option<String> {
-    let mut pieces = Vec::new();
-
-    if let Some(content) = payload.get("content") {
-        collect_codex_text(content, &mut pieces);
-    }
-
-    if let Some(summary) = payload.get("summary") {
-        collect_codex_text(summary, &mut pieces);
-    }
-
-    let text = pieces
-        .into_iter()
-        .map(|piece| piece.trim().to_string())
-        .filter(|piece| !piece.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
-    }
-}
-
-fn collect_codex_text(value: &Value, out: &mut Vec<String>) {
-    if let Some(text) = value.as_str() {
-        out.push(text.to_string());
-        return;
-    }
-
-    if let Some(items) = value.as_array() {
-        for item in items {
-            collect_codex_text(item, out);
-        }
-        return;
-    }
-
-    if let Some(object) = value.as_object() {
-        for key in ["text", "summary", "content"] {
-            if let Some(nested) = object.get(key) {
-                collect_codex_text(nested, out);
-            }
-        }
     }
 }
 
@@ -1165,31 +761,76 @@ fn sync_mirrored_messages(
     role: &str,
     old_content: &str,
     new_content: &str,
-) -> Result<(), String> {
-    if role.is_empty() || old_content.is_empty() {
-        return Ok(());
-    }
-
-    let first = changed_line_index.saturating_sub(CODEX_MIRROR_WINDOW);
-    let last = (changed_line_index + CODEX_MIRROR_WINDOW).min(parsed_lines.len().saturating_sub(1));
-    for line_index in first..=last {
-        if line_index == changed_line_index {
-            continue;
+) -> Result<Vec<(usize, Option<i64>)>, String> {
+    // A nearby response with identical text may be another turn. Only pair a
+    // response with its event(s), never two independent responses or events.
+    let mut mirrors = Vec::new();
+    let mut matched = std::collections::HashSet::new();
+    let target = editor.line(parsed_lines[changed_line_index]).ok_or("Missing target")?;
+    let target: Value = serde_json::from_str(target).map_err(|err| err.to_string())?;
+    let primary = target["payload"]["type"] == "message";
+    let turn = target.pointer("/payload/turn_id").and_then(Value::as_str);
+    let forward = changed_line_index + 1..parsed_lines.len();
+    let backward = (0..changed_line_index).rev();
+    for indices in [forward.take(CODEX_MIRROR_WINDOW).collect::<Vec<_>>(),
+                    backward.take(CODEX_MIRROR_WINDOW).collect()] {
+        for index in indices {
+            let raw = parsed_lines[index];
+            let earlier_response = primary && index < changed_line_index && index > 0 &&
+                editor.line(parsed_lines[index - 1])
+                    .and_then(|line| serde_json::from_str::<Value>(line).ok())
+                    .is_some_and(|row| {
+                        let payload = &row["payload"];
+                        payload["type"] == "message" && codex_message_role(payload) == Some(role)
+                            && codex_message_text_parts(payload).iter().any(|part| part.text == old_content)
+                    });
+            let stop = editor.edit_line(raw, |row| {
+                let payload = &row["payload"];
+                let kind = payload["type"].as_str().unwrap_or("").to_owned();
+                if matches!(kind.as_str(), "task_started" | "task_complete" | "turn_context" | "turn_aborted")
+                    || turn.zip(payload["turn_id"].as_str()).is_some_and(|(a,b)| a != b)
+                {
+                    return Ok(true);
+                }
+                let response = kind == "message";
+                let event = matches!(kind.as_str(), "user_message" | "agent_message");
+                if !response && !event && kind != "item_completed" {
+                    return Ok(false);
+                }
+                if (response || event) && primary == response {
+                    return Ok(true);
+                }
+                // In a response/event/response sequence the middle event already
+                // belongs to the earlier response. Never steal its only mirror.
+                if earlier_response {
+                    return Ok(true);
+                }
+                if matched.contains(&kind) {
+                    return Ok(true);
+                }
+                let before = row.clone();
+                sync_mirrored_row(row, role, old_content, new_content);
+                if *row != before {
+                    matched.insert(kind);
+                    mirrors.push((raw, row["ordinal"].as_i64()));
+                    Ok(false)
+                } else {
+                    Ok(response || event)
+                }
+            })?;
+            if stop { break; }
         }
-        editor.try_edit_line(parsed_lines[line_index], |row| {
-            sync_mirrored_row(row, role, old_content, new_content);
-            Ok(Some(()))
-        })?;
     }
 
     if role != "assistant" {
-        return Ok(());
+        return Ok(mirrors);
     }
     // The turn summary repeats the final answer.
     for &raw_index in parsed_lines.iter().skip(changed_line_index + 1) {
         let is_summary = editor
             .line(raw_index)
-            .is_some_and(|line| line.contains("\"task_complete\""));
+            .is_some_and(|line| ["task_complete", "task_started", "turn_context", "turn_aborted", "message"]
+                .iter().any(|kind| line.contains(kind)));
         if !is_summary {
             continue;
         }
@@ -1197,6 +838,11 @@ fn sync_mirrored_messages(
             let Some(payload) = row.get_mut("payload") else {
                 return Ok(None);
             };
+            if matches!(payload["type"].as_str(), Some("task_started" | "turn_context" | "turn_aborted" | "message"))
+                || turn.zip(payload["turn_id"].as_str()).is_some_and(|(a,b)| a != b)
+            {
+                return Ok(Some(()));
+            }
             if payload.get("type").and_then(Value::as_str) != Some("task_complete") {
                 return Ok(None);
             }
@@ -1209,7 +855,7 @@ fn sync_mirrored_messages(
             break;
         }
     }
-    Ok(())
+    Ok(mirrors)
 }
 
 fn sync_mirrored_row(row: &mut Value, role: &str, old_content: &str, new_content: &str) {
@@ -1260,8 +906,8 @@ fn sync_mirrored_row(row: &mut Value, role: &str, old_content: &str, new_content
 /// What changed in a rollout, for the stores Codex derives from it.
 struct CodexHistoryEdit<'a> {
     thread_id: &'a str,
-    /// `ordinal` of the edited rollout line, when the rollout records one.
-    ordinal: Option<i64>,
+    ordinals: &'a [i64],
+    first_user: bool,
     role: &'a str,
     old_content: &'a str,
     new_content: &'a str,
@@ -1281,6 +927,8 @@ fn newest_codex_database(codex_home: &Path, prefix: &str) -> Option<PathBuf> {
                 .strip_suffix(".sqlite")?
                 .parse()
                 .ok()?;
+            #[cfg(feature = "personal")]
+            if !crate::personal::regular(&entry.path()) { return None; }
             Some((version, entry.path()))
         })
         .max_by_key(|(version, _)| *version)
@@ -1340,42 +988,41 @@ fn stage_codex_history(
         "assistant" => Some("agentMessage"),
         _ => None,
     };
-    if let (Some(item_type), Some(ordinal), false) =
-        (item_type, edit.ordinal, edit.old_content.is_empty())
-    {
-        let window = CODEX_MIRROR_WINDOW as i64;
-        let rows: Vec<(String, String, String)> = tx
-            .prepare(
-                "SELECT turn_id, item_id, item_json FROM thread_items
-                 WHERE thread_id = ?1 AND item_type = ?2 AND rollout_ordinal BETWEEN ?3 AND ?4",
-            )?
-            .query_map(
-                params![edit.thread_id, item_type, ordinal - window, ordinal + window],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?
-            .collect::<rusqlite::Result<_>>()?;
+    if let Some(item_type) = item_type {
+        for ordinal in edit.ordinals {
+            let rows: Vec<(String, String, String)> = tx
+                .prepare(
+                    "SELECT turn_id, item_id, item_json FROM thread_items
+                     WHERE thread_id = ?1 AND item_type = ?2 AND rollout_ordinal = ?3",
+                )?
+                .query_map(
+                    params![edit.thread_id, item_type, ordinal],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?
+                .collect::<rusqlite::Result<_>>()?;
 
-        for (turn_id, item_id, item_json) in rows {
-            let Ok(old_item) = serde_json::from_str::<Value>(&item_json) else {
-                continue;
-            };
-            let mut new_item = old_item.clone();
-            if new_item.get("text").and_then(Value::as_str) == Some(edit.old_content) {
-                new_item["text"] = Value::String(edit.new_content.to_string());
+            for (turn_id, item_id, item_json) in rows {
+                let Ok(old_item) = serde_json::from_str::<Value>(&item_json) else {
+                    continue;
+                };
+                let mut new_item = old_item.clone();
+                if new_item.get("text").and_then(Value::as_str) == Some(edit.old_content) {
+                    new_item["text"] = Value::String(edit.new_content.to_string());
+                }
+                if let Some(content) = new_item.get_mut("content") {
+                    update_mirrored_response_content(content, edit.old_content, edit.new_content);
+                }
+                if new_item == old_item {
+                    continue;
+                }
+                let updated = splice_changed_strings(&item_json, &old_item, &new_item)
+                    .unwrap_or_else(|| new_item.to_string());
+                tx.execute(
+                    "UPDATE thread_items SET item_json = ?1
+                     WHERE thread_id = ?2 AND turn_id = ?3 AND item_id = ?4",
+                    params![updated, edit.thread_id, turn_id, item_id],
+                )?;
             }
-            if let Some(content) = new_item.get_mut("content") {
-                update_mirrored_response_content(content, edit.old_content, edit.new_content);
-            }
-            if new_item == old_item {
-                continue;
-            }
-            let updated = splice_changed_strings(&item_json, &old_item, &new_item)
-                .unwrap_or_else(|| new_item.to_string());
-            tx.execute(
-                "UPDATE thread_items SET item_json = ?1
-                 WHERE thread_id = ?2 AND turn_id = ?3 AND item_id = ?4",
-                params![updated, edit.thread_id, turn_id, item_id],
-            )?;
         }
     }
 
@@ -1404,7 +1051,7 @@ fn stage_codex_history(
 
 /// The thread list shows text copied from the first user message.
 fn sync_codex_thread_summary(codex_home: &Path, edit: &CodexHistoryEdit<'_>) {
-    if edit.role != "user" || edit.old_content.is_empty() || edit.new_content.is_empty() {
+    if !edit.first_user || edit.old_content.is_empty() || edit.new_content.is_empty() {
         return;
     }
     let Some(conn) =
@@ -1438,7 +1085,7 @@ fn update_mirrored_response_content(content: &mut Value, old_content: &str, new_
     }
 }
 
-fn encode_path_key(path: &Path) -> String {
+pub(crate) fn encode_path_key(path: &Path) -> String {
     path.canonicalize()
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
@@ -1446,6 +1093,7 @@ fn encode_path_key(path: &Path) -> String {
 }
 
 fn modified_nanos(path: &Path) -> u128 {
+    if packed::sample(path) { return 1_767_268_800_000_000_000; }
     fs::metadata(path)
         .and_then(|metadata| metadata.modified())
         .and_then(|time| {
@@ -1457,15 +1105,22 @@ fn modified_nanos(path: &Path) -> u128 {
 }
 
 fn collect_jsonl_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    #[cfg(feature = "personal")]
+    if !crate::lab::plain_metadata(dir).is_ok_and(|meta| meta.is_dir()) { return; }
+    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) { return; }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        let Ok(kind) = entry.file_type() else { continue; };
+        if kind.is_dir() {
             collect_jsonl_recursive(&path, out);
-        } else if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+        } else if kind.is_file() && (path.extension().is_some_and(|ext| ext == "jsonl")
+            || (is_packed(&path) && !path.with_extension("").exists())) {
+            #[cfg(feature = "personal")]
+            if !crate::personal::regular(&path) { continue; }
             out.push(path);
         }
     }
@@ -1478,79 +1133,18 @@ impl CodexPlatform {
         alias_map: &HashMap<String, String>,
         cache: Option<&SessionSummaryCache<'_>>,
     ) -> SessionListItem {
-        let session_key = encode_path_key(path);
+        let session_key = self.key(path);
         let summary = self.cached_scan_summary(path, &session_key, cache);
         let alias = alias_map.get(&session_key).cloned().unwrap_or_default();
 
-        SessionListItem {
-            platform: "codex".to_string(),
-            session_key,
-            session_id: summary.session_id.clone(),
-            display_title: if alias.is_empty() {
-                summary.session_id
-            } else {
-                alias.clone()
-            },
-            alias_title: alias,
-            preview: summary.preview,
-            updated_at: modified_nanos(path).to_string(),
-            cwd: summary.cwd,
-            editable: true,
-            content_matches: vec![],
-            total_content_matches: 0,
-            favorite: false,
-            source_label: String::new(),
-            agent_group: summary.agent.map(|agent| SessionAgentGroup {
-                parent_session_id: agent.parent_session_id,
-                depth: agent.depth,
-                nickname: agent.nickname,
-                role: agent.role,
-                path: agent.path,
-                orphaned: false,
-                children: Vec::new(),
-            }),
+        let mut item = parser::list_item(summary, session_key, alias, modified_nanos(path).to_string(), self.writable(path));
+        if is_packed(path) {
+            item.source_label = "Zstd".into();
+        } else if self.is_archived(path) {
+            item.source_label = "Codex archive".into();
         }
+        item
     }
-}
-
-fn codex_agent_metadata(payload: &Value) -> Option<CodexAgentMetadata> {
-    let source_spawn = payload
-        .get("source")
-        .and_then(|source| source.get("subagent"))
-        .and_then(|subagent| subagent.get("thread_spawn"));
-    let is_subagent = source_spawn.is_some()
-        || payload
-            .get("parent_thread_id")
-            .and_then(Value::as_str)
-            .is_some()
-        || payload.get("thread_source").and_then(Value::as_str) == Some("subagent");
-    if !is_subagent {
-        return None;
-    }
-
-    let text = |name: &str| {
-        payload
-            .get(name)
-            .and_then(Value::as_str)
-            .or_else(|| {
-                source_spawn
-                    .and_then(|spawn| spawn.get(name))
-                    .and_then(Value::as_str)
-            })
-            .map(ToString::to_string)
-    };
-    let depth = source_spawn
-        .and_then(|spawn| spawn.get("depth"))
-        .and_then(Value::as_i64)
-        .and_then(|value| i32::try_from(value).ok());
-
-    Some(CodexAgentMetadata {
-        parent_session_id: text("parent_thread_id"),
-        depth,
-        nickname: text("agent_nickname"),
-        role: text("agent_role").or_else(|| text("agent_type")),
-        path: text("agent_path"),
-    })
 }
 
 fn path_is_within_root(path: &str, root: &Path) -> bool {
@@ -1577,8 +1171,51 @@ fn normalize_path_for_prefix(path: &str) -> String {
 }
 
 #[cfg(test)]
+#[path = "../../crates/session-core/fixtures/contract.rs"]
+mod contract;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn injected_agents_instructions_do_not_consume_a_message_or_shift_edit_targets() {
+        for heading in ["# AGENTS.md instructions", "# AGENTS.md instructions for /lab"] {
+            let text = format!("{heading}\r\n\r\n<INSTRUCTIONS>\r\nprivate settings\r\n</INSTRUCTIONS>");
+            let rows = [
+                json!({"payload":{"type":"message","role":"user","content":[{"text":text}]}}),
+                json!({"payload":{"type":"user_message","message":text}}),
+                json!({"payload":{"type":"user_message","message":"real question"}}),
+            ];
+            let raw = rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+            assert_eq!(parser::scan_summary(raw.as_bytes(), "test").preview, "real question");
+            let blocks = parser::blocks(&rows, "key");
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0].edit_target, "key::2");
+            assert!(search_entry(&rows[0], 0).is_none());
+            assert!(search_entry(&rows[1], 1).is_none());
+            assert!(should_include_response_message("assistant", &text));
+            assert!(should_include_response_message("user", &format!("{text}\nExplain this.")));
+            assert!(should_include_response_message("user", "# AGENTS.md instructions\nHow?"));
+        }
+    }
+
+    #[test]
+    fn local_codex_matches_shared_projection_and_preserves_edit_targets() {
+        let home = std::env::temp_dir().join(format!("mf-local-{}", uuid::Uuid::new_v4()));
+        let dir = home.join("sessions");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("rollout-synthetic.jsonl"), contract::RECORD).unwrap();
+        let platform = CodexPlatform::new(home.clone(), None);
+        let item = platform.list_sessions(&HashMap::new(), None, 0).items.remove(0);
+        let detail = platform.get_session_detail(&item.session_key, &HashMap::new()).unwrap();
+        fs::remove_dir_all(home).unwrap();
+        contract::assert_projection(&item, &detail);
+        assert!(item.editable && detail.blocks[0].editable);
+        assert_eq!(detail.blocks[0].edit_target, format!("{}::1::0::text", item.session_key));
+        assert!(!detail.commands.is_empty());
+    }
 
     #[test]
     fn parses_top_level_subagent_metadata_and_legacy_role_alias() {
@@ -1639,7 +1276,6 @@ mod tests {
 
     #[test]
     fn blocks_merge_function_call_and_output_on_following_agent_message() {
-        let platform = CodexPlatform::new(PathBuf::from("unused"), None);
         let lines = vec![
             json!({ "payload": { "type": "user_message", "message": "run tests" } }),
             json!({ "payload": { "type": "function_call", "call_id": "call_1", "name": "shell", "arguments": { "command": "cargo test" } } }),
@@ -1647,7 +1283,7 @@ mod tests {
             json!({ "payload": { "type": "agent_message", "message": "Tests passed." } }),
         ];
 
-        let blocks = platform.blocks(&lines, "session.jsonl");
+        let blocks = parser::blocks(&lines, "session.jsonl");
 
         assert_eq!(blocks.len(), 2);
         assert!(blocks[0].tool_calls.is_empty());
@@ -1665,7 +1301,6 @@ mod tests {
 
     #[test]
     fn blocks_attach_pending_function_calls_to_previous_agent_before_user_message() {
-        let platform = CodexPlatform::new(PathBuf::from("unused"), None);
         let lines = vec![
             json!({ "payload": { "type": "agent_message", "message": "I will inspect it." } }),
             json!({ "payload": { "type": "function_call", "call_id": "call_1", "name": "shell", "arguments": { "command": "rg TODO" } } }),
@@ -1673,7 +1308,7 @@ mod tests {
             json!({ "payload": { "type": "user_message", "message": "continue" } }),
         ];
 
-        let blocks = platform.blocks(&lines, "session.jsonl");
+        let blocks = parser::blocks(&lines, "session.jsonl");
 
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].role, "assistant");
@@ -1694,7 +1329,6 @@ mod tests {
 
     #[test]
     fn blocks_parse_response_messages_reasoning_and_skip_mirrored_events() {
-        let platform = CodexPlatform::new(PathBuf::from("unused"), None);
         let lines = vec![
             json!({ "payload": { "type": "message", "role": "developer", "content": [{ "type": "input_text", "text": "developer" }] } }),
             json!({ "payload": { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "<environment_context>\nignored" }] } }),
@@ -1705,7 +1339,7 @@ mod tests {
             json!({ "payload": { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "done" }] } }),
         ];
 
-        let blocks = platform.blocks(&lines, "session.jsonl");
+        let blocks = parser::blocks(&lines, "session.jsonl");
 
         assert_eq!(blocks.len(), 3);
         assert_eq!(blocks[0].role, "user");
@@ -1724,8 +1358,9 @@ mod tests {
             "memory-forge-codex-update-test-{}",
             std::process::id()
         ));
-        fs::create_dir_all(&root).expect("create temp dir");
-        let path = root.join("session.jsonl");
+        let sessions = root.join("sessions");
+        fs::create_dir_all(&sessions).expect("create temp dir");
+        let path = sessions.join("session.jsonl");
         let rows = vec![
             json!({ "payload": { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "old request" }] } }),
             json!({ "payload": { "type": "user_message", "message": "old request" } }),
@@ -1743,7 +1378,7 @@ mod tests {
         )
         .expect("write session");
 
-        let platform = CodexPlatform::new(PathBuf::from("unused"), None);
+        let platform = CodexPlatform::new(root.clone(), None);
         let edit_target = format!("{}::0::0::text", path.to_string_lossy());
         let old = platform
             .update_message(&edit_target, "new request")
@@ -1870,6 +1505,10 @@ mod tests {
                 params![item_json],
             )
             .expect("insert item");
+        history.execute(
+            "INSERT INTO thread_items VALUES ('thread-1', 'turn-2', 'repeat', 4, ?1, 'userMessage')",
+            params![item_json],
+        ).unwrap();
         history
             .execute(
                 "INSERT INTO thread_turns VALUES ('thread-1', 'turn-1', ?1, ?2), ('thread-1', 'turn-2', ?3, ?4)",
@@ -1910,12 +1549,16 @@ mod tests {
 
         let history = Connection::open(home.join("thread_history_1.sqlite")).expect("history db");
         let stored_item: String = history
-            .query_row("SELECT item_json FROM thread_items", [], |row| row.get(0))
+            .query_row("SELECT item_json FROM thread_items WHERE item_id='item-user'", [], |row| row.get(0))
             .expect("read item");
         assert_eq!(
             stored_item,
             item_json.replace("old request", "new and longer request")
         );
+        let repeated: String = history.query_row(
+            "SELECT item_json FROM thread_items WHERE item_id='repeat'", [], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(repeated, item_json);
         let turns: Vec<(i64, i64)> = history
             .prepare(
                 "SELECT rollout_byte_offset, rollout_end_byte_offset FROM thread_turns ORDER BY turn_id",
@@ -1952,6 +1595,17 @@ mod tests {
             )
             .expect("read thread summary");
         drop(state);
+
+        platform.update_message_checked(&edit_target, "old request", Some("new and longer request")).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let history = Connection::open(home.join("thread_history_1.sqlite")).unwrap();
+        let restored: (i64, i64, i64) = history.query_row(
+            "SELECT rollout_byte_offset, rollout_end_byte_offset, next_rollout_byte_offset
+             FROM thread_turns JOIN thread_history_projection_state USING(thread_id)
+             WHERE turn_id='turn-2'", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        ).unwrap();
+        assert_eq!(restored, (offset_of(4), file_len, file_len));
+        drop(history);
         fs::remove_dir_all(&home).ok();
 
         assert_eq!(summary.0, "new and longer request");

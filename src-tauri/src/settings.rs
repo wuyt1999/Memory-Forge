@@ -14,11 +14,23 @@ const SETTINGS_FILE_NAME: &str = "settings.json";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(skip)]
+    pub lab: Option<crate::lab::Lab>,
+    #[cfg(feature = "personal")]
+    #[serde(default)]
+    pub local_access: Option<crate::personal::Grant>,
+    #[cfg(feature = "personal")]
+    #[serde(skip)]
+    pub revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub theme: String,
     pub locale: String,
     pub close_to_tray_on_close: bool,
     pub launch_on_startup: bool,
     pub reduce_motion: bool,
+    #[serde(default = "enabled_by_default")]
+    pub fold_codex_replies: bool,
+    #[serde(default = "enabled_by_default")]
+    pub hide_untitled_remote: bool,
     #[serde(default)]
     pub claude_home: Option<String>,
     #[serde(default)]
@@ -69,6 +81,25 @@ pub struct AppSettings {
     pub visible_platforms: Vec<String>,
     #[serde(default)]
     pub navigation_items: Option<Vec<String>>,
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+#[test]
+fn display_preferences_survive_settings_upgrade_and_restart() {
+    let mut old = serde_json::to_value(AppSettings::default()).unwrap();
+    for name in ["foldCodexReplies", "hideUntitledRemote"] {
+        old.as_object_mut().unwrap().remove(name).unwrap();
+    }
+    let mut saved: AppSettings = serde_json::from_value(old).unwrap();
+    assert!(saved.fold_codex_replies && saved.hide_untitled_remote);
+    saved.fold_codex_replies = false;
+    saved.hide_untitled_remote = false;
+    let data = serde_json::to_vec(&saved).unwrap();
+    let loaded: AppSettings = serde_json::from_slice(&data).unwrap();
+    assert!(!loaded.fold_codex_replies && !loaded.hide_untitled_remote);
 }
 
 fn default_visible_platforms() -> Vec<String> {
@@ -154,11 +185,18 @@ fn migrate_settings(mut settings: AppSettings) -> AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            lab: None,
+            #[cfg(feature = "personal")]
+            local_access: None,
+            #[cfg(feature = "personal")]
+            revoked: Default::default(),
             theme: "chrono".to_string(),
             locale: "zh-CN".to_string(),
             close_to_tray_on_close: true,
             launch_on_startup: false,
             reduce_motion: false,
+            fold_codex_replies: true,
+            hide_untitled_remote: true,
             claude_home: None,
             codex_home: None,
             codex_project_root: None,
@@ -188,7 +226,7 @@ impl Default for AppSettings {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettingsPatch {
     pub theme: Option<String>,
@@ -196,6 +234,8 @@ pub struct AppSettingsPatch {
     pub close_to_tray_on_close: Option<bool>,
     pub launch_on_startup: Option<bool>,
     pub reduce_motion: Option<bool>,
+    pub fold_codex_replies: Option<bool>,
+    pub hide_untitled_remote: Option<bool>,
     pub claude_home: Option<Option<String>>,
     pub codex_home: Option<Option<String>>,
     pub codex_project_root: Option<Option<String>>,
@@ -226,6 +266,14 @@ pub struct AppSettingsPatch {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopSnapshot {
+    pub sources: Vec<crate::sources::SourceInfo>,
+    pub ssh_profiles_unavailable: bool,
+    pub isolated: bool,
+    pub ssh_lab: bool,
+    #[cfg(feature = "personal")]
+    pub personal: crate::personal::Status,
+    pub live_ssh: bool,
+    pub simulations: bool,
     pub app_name: String,
     pub version: String,
     pub runtime: String,
@@ -244,8 +292,17 @@ pub struct SharedSettingsState {
     pub settings: Mutex<AppSettings>,
 }
 
-pub fn initialize(app: &AppHandle, state: &SharedSettingsState) -> Result<(), String> {
-    let loaded = load_settings(app)?;
+pub fn initialize(
+    app: &AppHandle,
+    state: &SharedSettingsState,
+    lab: Option<crate::lab::Lab>,
+) -> Result<(), String> {
+    let mut loaded = load_settings(app)?;
+    #[cfg(feature = "personal")]
+    crate::personal::configure(&mut loaded);
+    if let Some(lab) = lab {
+        loaded = lab.settings(&loaded);
+    }
     let mut guard = state
         .settings
         .lock()
@@ -282,13 +339,7 @@ pub fn bootstrap(app: &AppHandle, state: &SharedSettingsState) -> Result<Desktop
         .lock()
         .map_err(|_| "failed to lock settings state".to_string())?;
 
-    let autostart_supported = match app.autolaunch().is_enabled() {
-        Ok(enabled) => {
-            settings.launch_on_startup = enabled;
-            true
-        }
-        Err(_) => false,
-    };
+    let autostart_supported = read_autostart(app, &mut settings);
 
     persist_settings(app, &settings)?;
 
@@ -312,6 +363,21 @@ pub fn update_settings(
         .lock()
         .map_err(|_| "failed to lock settings state".to_string())?;
 
+    if settings.lab.is_some() || cfg!(feature = "personal") {
+        // Reject privileged fields before applying even a partial patch.
+        let allowed = AppSettingsPatch {
+            theme: patch.theme.clone(),
+            locale: patch.locale.clone(),
+            reduce_motion: patch.reduce_motion,
+            fold_codex_replies: patch.fold_codex_replies,
+            hide_untitled_remote: patch.hide_untitled_remote,
+            ..Default::default()
+        };
+        if patch != allowed {
+            return Err("Only appearance settings can change in lab profiles".into());
+        }
+    }
+
     if let Some(theme) = patch.theme {
         apply_window_background(app, &theme);
         settings.theme = theme;
@@ -328,6 +394,12 @@ pub fn update_settings(
 
     if let Some(reduce_motion) = patch.reduce_motion {
         settings.reduce_motion = reduce_motion;
+    }
+    if let Some(fold) = patch.fold_codex_replies {
+        settings.fold_codex_replies = fold;
+    }
+    if let Some(hide) = patch.hide_untitled_remote {
+        settings.hide_untitled_remote = hide;
     }
 
     if let Some(claude_home) = patch.claude_home {
@@ -430,18 +502,14 @@ pub fn update_settings(
         settings.navigation_items = Some(navigation_items);
     }
 
-    let autostart_supported = if let Some(launch_on_startup) = patch.launch_on_startup {
+    let autostart_supported = if settings.lab.is_some() || cfg!(feature = "personal") {
+        false
+    } else if let Some(launch_on_startup) = patch.launch_on_startup {
         set_autostart(app, launch_on_startup)?;
         settings.launch_on_startup = launch_on_startup;
         true
     } else {
-        match app.autolaunch().is_enabled() {
-            Ok(enabled) => {
-                settings.launch_on_startup = enabled;
-                true
-            }
-            Err(_) => false,
-        }
+        read_autostart(app, &mut settings)
     };
 
     persist_settings(app, &settings)?;
@@ -453,6 +521,19 @@ pub fn update_settings(
         autostart_supported,
         db_path.to_string_lossy().to_string(),
     )
+}
+
+fn read_autostart(app: &AppHandle, settings: &mut AppSettings) -> bool {
+    if settings.lab.is_some() || cfg!(feature = "personal") {
+        return false;
+    }
+    match app.autolaunch().is_enabled() {
+        Ok(enabled) => {
+            settings.launch_on_startup = enabled;
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 fn set_autostart(app: &AppHandle, enabled: bool) -> Result<(), String> {
@@ -489,8 +570,19 @@ fn snapshot_from_settings(
         .app_data_dir()
         .map_err(|error| format!("failed to resolve app data directory: {error}"))?;
 
+    let (sources, ssh_profiles_unavailable) = app.state::<crate::sources::Sources>().catalog();
+    #[cfg(feature = "personal")]
+    let (personal, sources) = crate::personal::snapshot(&settings, sources);
     Ok(DesktopSnapshot {
-        app_name: APP_NAME.to_string(),
+        sources,
+        ssh_profiles_unavailable,
+        isolated: settings.lab.is_some() || cfg!(feature = "personal"),
+        #[cfg(feature = "personal")]
+        personal,
+        live_ssh: crate::lab::live_ssh(settings.lab.is_some()),
+        simulations: crate::lab::simulations(settings.lab.is_some()),
+        ssh_lab: settings.lab.is_some() && cfg!(feature = "ssh-lab"),
+        app_name: app.config().product_name.clone().unwrap_or_else(|| APP_NAME.into()),
         version: app.package_info().version.to_string(),
         runtime: "tauri".to_string(),
         config_dir: config_dir.display().to_string(),
@@ -528,7 +620,7 @@ fn load_settings(app: &AppHandle) -> Result<AppSettings, String> {
         })
 }
 
-fn persist_settings(app: &AppHandle, settings: &AppSettings) -> Result<(), String> {
+pub(crate) fn persist_settings(app: &AppHandle, settings: &AppSettings) -> Result<(), String> {
     let path = settings_file_path(app)?;
     let json = serde_json::to_string_pretty(settings)
         .map_err(|error| format!("failed to serialize settings: {error}"))?;

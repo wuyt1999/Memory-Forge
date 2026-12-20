@@ -7,7 +7,7 @@ use std::time::SystemTime;
 
 const MAX_INDEX_TEXT_BYTES: usize = 8 * 1024;
 const MAX_SESSION_INDEX_BYTES: usize = 256 * 1024;
-const SESSION_CONTENT_INDEX_VERSION: i64 = 2;
+const SESSION_CONTENT_INDEX_VERSION: i64 = 3;
 
 const BUILTIN_PROMPT_FENJUE_CTF_NAME: &str = "焚诀·CTF 比赛";
 const BUILTIN_PROMPT_FENJUE_CTF_TAGS: &str = "代码,分析,CTF,焚诀";

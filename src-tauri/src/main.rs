@@ -1,19 +1,30 @@
-// Prevents additional console window on Windows in release, DO NOT REMOVE!!
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Standalone lab and release builds both launch directly from Explorer.
+#![cfg_attr(
+    any(not(debug_assertions), feature = "lab-standalone", feature = "personal"),
+    windows_subsystem = "windows"
+)]
 
 mod database;
 mod editor_targets;
 mod embedded_terminal;
+mod lab;
+#[cfg(feature = "personal")]
+mod personal;
 mod platforms;
 mod session_service;
 mod session_transfer;
 mod settings;
 mod shell;
+mod sources;
+#[cfg(any(feature = "ssh-lab", feature = "ssh-live"))]
+mod ssh_lab;
 mod terminal;
 mod update_checker;
 
 use database::{DbState, PromptCreate, PromptUpdate};
 use session_service::DashboardSummary;
+use sources::SessionSource;
+use std::sync::Arc;
 use settings::{AppSettingsPatch, SharedSettingsState};
 use tauri::Manager;
 use tauri_plugin_autostart::MacosLauncher;
@@ -52,16 +63,9 @@ async fn check_update(app: tauri::AppHandle) -> Result<update_checker::UpdateInf
 }
 
 #[tauri::command]
-async fn dashboard_summary(
-    db: tauri::State<'_, DbState>,
-    settings_state: tauri::State<'_, SharedSettingsState>,
-) -> Result<DashboardSummary, String> {
-    let settings = settings_state
-        .settings
-        .lock()
-        .map_err(|_| "lock error".to_string())?
-        .clone();
-    let db_path = db.db_path.clone();
+async fn dashboard_summary(source: SessionSource) -> Result<DashboardSummary, String> {
+    let db_path = source.db.db_path.clone();
+    let settings = source.settings;
 
     tauri::async_runtime::spawn_blocking(move || {
         let db = DbState::new(&db_path)?;
@@ -73,20 +77,15 @@ async fn dashboard_summary(
 
 #[tauri::command]
 async fn session_list(
-    db: tauri::State<'_, DbState>,
-    settings_state: tauri::State<'_, SharedSettingsState>,
+    source: SessionSource,
     platform: String,
     query: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
     show_archived: Option<bool>,
 ) -> Result<session_service::SessionListResponse, String> {
-    let settings = settings_state
-        .settings
-        .lock()
-        .map_err(|_| "lock error".to_string())?
-        .clone();
-    let db_path = db.db_path.clone();
+    let db_path = source.db.db_path.clone();
+    let settings = source.settings;
     tauri::async_runtime::spawn_blocking(move || {
         let db = DbState::new(&db_path)?;
         session_service::session_list(
@@ -104,17 +103,31 @@ async fn session_list(
 }
 
 #[tauri::command]
-fn session_detail(
-    db: tauri::State<'_, DbState>,
-    settings_state: tauri::State<'_, SharedSettingsState>,
+async fn session_detail(
+    source: SessionSource,
     platform: String,
     session_key: String,
+    interactive: Option<bool>,
 ) -> Result<platforms::SessionDetail, String> {
-    let settings = settings_state
-        .settings
-        .lock()
-        .map_err(|_| "lock error".to_string())?;
-    session_service::session_detail(&db, &settings, &platform, &session_key)
+    // Only sidebar selection supersedes a previous selection. Exports and
+    // background reads do not participate in cancellation.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SELECTION: AtomicU64 = AtomicU64::new(0);
+    let generation = interactive.unwrap_or(false)
+        .then(|| SELECTION.fetch_add(1, Ordering::Relaxed).wrapping_add(1));
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(id) = generation {
+            return session_service::selected_detail(
+                &source.db, &source.settings, &platform, &session_key,
+                &|| SELECTION.load(Ordering::Relaxed) != id,
+            );
+        }
+        session_service::session_detail(
+            &source.db, &source.settings, &platform, &session_key,
+        )
+    })
+    .await
+    .map_err(|e| format!("Task error: {e}"))?
 }
 
 #[tauri::command]
@@ -200,52 +213,47 @@ async fn open_path_in_editor(editor_id: String, path: String) -> Result<bool, St
 
 #[tauri::command]
 fn session_set_alias(
-    db: tauri::State<'_, DbState>,
+    source: SessionSource,
     platform: String,
     session_key: String,
     title: String,
 ) -> Result<database::SessionAlias, String> {
-    session_service::session_set_alias(&db, &platform, &session_key, &title)
+    session_service::session_set_alias(&source.db, &platform, &session_key, &title)
 }
 
 #[tauri::command]
 fn session_toggle_flag(
-    db: tauri::State<'_, DbState>,
+    source: SessionSource,
     platform: String,
     session_key: String,
     flag: String,
 ) -> Result<bool, String> {
-    session_service::session_toggle_flag(&db, &platform, &session_key, &flag)
+    session_service::session_toggle_flag(&source.db, &platform, &session_key, &flag)
 }
 
 #[tauri::command]
 fn session_batch_set_flag(
-    db: tauri::State<'_, DbState>,
+    source: SessionSource,
     platform: String,
     session_keys: Vec<String>,
     flag: String,
     set: bool,
 ) -> Result<usize, String> {
-    session_service::session_batch_set_flag(&db, &platform, &session_keys, &flag, set)
+    session_service::session_batch_set_flag(&source.db, &platform, &session_keys, &flag, set)
 }
 
 #[tauri::command]
 fn session_edit_message(
-    db: tauri::State<'_, DbState>,
-    settings_state: tauri::State<'_, SharedSettingsState>,
+    source: SessionSource,
     platform: String,
     message_id: String,
     content: String,
     session_key: String,
     expected_content: Option<String>,
 ) -> Result<(), String> {
-    let settings = settings_state
-        .settings
-        .lock()
-        .map_err(|_| "lock error".to_string())?;
     session_service::session_edit_message(
-        &db,
-        &settings,
+        &source.db,
+        &source.settings,
         &platform,
         &message_id,
         &content,
@@ -256,75 +264,60 @@ fn session_edit_message(
 
 #[tauri::command]
 fn session_erase_tool_call(
-    db: tauri::State<'_, DbState>,
-    settings_state: tauri::State<'_, SharedSettingsState>,
+    source: SessionSource,
     platform: String,
     tool_call_id: String,
     session_key: String,
 ) -> Result<(), String> {
-    let settings = settings_state
-        .settings
-        .lock()
-        .map_err(|_| "lock error".to_string())?;
-    session_service::session_erase_tool_call(&db, &settings, &platform, &tool_call_id, &session_key)
+    session_service::session_erase_tool_call(&source.db, &source.settings, &platform, &tool_call_id, &session_key)
 }
 
 #[tauri::command]
 fn session_erase_messages(
-    db: tauri::State<'_, DbState>,
-    settings_state: tauri::State<'_, SharedSettingsState>,
+    source: SessionSource,
     platform: String,
     session_key: String,
     targets: Vec<session_service::EraseTarget>,
 ) -> Result<session_service::BatchEraseResult, String> {
-    let settings = settings_state
-        .settings
-        .lock()
-        .map_err(|_| "lock error".to_string())?;
-    session_service::session_erase_messages(&db, &settings, &platform, &session_key, &targets)
+    session_service::session_erase_messages(&source.db, &source.settings, &platform, &session_key, &targets)
 }
 
 #[tauri::command]
 fn session_edit_log(
-    db: tauri::State<'_, DbState>,
+    source: SessionSource,
     platform: String,
     session_key: String,
 ) -> Result<Vec<database::EditLog>, String> {
-    session_service::session_edit_log(&db, &platform, &session_key)
+    session_service::session_edit_log(&source.db, &platform, &session_key)
 }
 
 #[tauri::command]
 fn session_delete_edit_log(
-    db: tauri::State<'_, DbState>,
+    source: SessionSource,
     platform: String,
     session_key: String,
     edit_log_id: i64,
 ) -> Result<bool, String> {
-    session_service::session_delete_edit_log(&db, &platform, &session_key, edit_log_id)
+    session_service::session_delete_edit_log(&source.db, &platform, &session_key, edit_log_id)
 }
 
 #[tauri::command]
 fn session_clear_edit_logs(
-    db: tauri::State<'_, DbState>,
+    source: SessionSource,
     platform: String,
     session_key: String,
 ) -> Result<usize, String> {
-    session_service::session_clear_edit_logs(&db, &platform, &session_key)
+    session_service::session_clear_edit_logs(&source.db, &platform, &session_key)
 }
 
 #[tauri::command]
 fn session_restore_message(
-    db: tauri::State<'_, DbState>,
-    settings_state: tauri::State<'_, SharedSettingsState>,
+    source: SessionSource,
     platform: String,
     edit_log_id: i64,
     session_key: String,
 ) -> Result<(), String> {
-    let settings = settings_state
-        .settings
-        .lock()
-        .map_err(|_| "lock error".to_string())?;
-    session_service::session_restore_message(&db, &settings, &platform, edit_log_id, &session_key)
+    session_service::session_restore_message(&source.db, &source.settings, &platform, edit_log_id, &session_key)
 }
 
 /// Ask the user where to save an export. The path never comes from the
@@ -430,7 +423,7 @@ fn session_import_raw_jsonl(
 
 #[tauri::command]
 fn prompt_list(
-    db: tauri::State<'_, DbState>,
+    db: tauri::State<'_, Arc<DbState>>,
     search: Option<&str>,
     tag: Option<&str>,
 ) -> Result<Vec<database::Prompt>, String> {
@@ -439,7 +432,7 @@ fn prompt_list(
 
 #[tauri::command]
 fn prompt_create(
-    db: tauri::State<'_, DbState>,
+    db: tauri::State<'_, Arc<DbState>>,
     input: PromptCreate,
 ) -> Result<database::Prompt, String> {
     database::create_prompt(&db.conn, &input)
@@ -447,7 +440,7 @@ fn prompt_create(
 
 #[tauri::command]
 fn prompt_update(
-    db: tauri::State<'_, DbState>,
+    db: tauri::State<'_, Arc<DbState>>,
     id: i64,
     input: PromptUpdate,
 ) -> Result<database::Prompt, String> {
@@ -455,23 +448,23 @@ fn prompt_update(
 }
 
 #[tauri::command]
-fn prompt_delete(db: tauri::State<'_, DbState>, id: i64) -> Result<(), String> {
+fn prompt_delete(db: tauri::State<'_, Arc<DbState>>, id: i64) -> Result<(), String> {
     database::delete_prompt(&db.conn, id)
 }
 
 #[tauri::command]
-fn prompt_use(db: tauri::State<'_, DbState>, id: i64) -> Result<database::Prompt, String> {
+fn prompt_use(db: tauri::State<'_, Arc<DbState>>, id: i64) -> Result<database::Prompt, String> {
     database::increment_prompt_use(&db.conn, id)
 }
 
 #[tauri::command]
-fn prompt_export(db: tauri::State<'_, DbState>) -> Result<Vec<database::Prompt>, String> {
+fn prompt_export(db: tauri::State<'_, Arc<DbState>>) -> Result<Vec<database::Prompt>, String> {
     database::export_prompts(&db.conn)
 }
 
 #[tauri::command]
 fn prompt_import(
-    db: tauri::State<'_, DbState>,
+    db: tauri::State<'_, Arc<DbState>>,
     prompts: Vec<PromptCreate>,
 ) -> Result<usize, String> {
     database::import_prompts(&db.conn, &prompts)
@@ -480,7 +473,46 @@ fn prompt_import(
 // ─── Main ───
 
 fn main() {
-    tauri::Builder::default()
+    let mut context = tauri::generate_context!();
+    let config = context.config();
+    #[cfg(feature = "personal")]
+    let smoke = personal::startup_check();
+    let lab = lab::Lab::for_launch(&config.identifier, config.product_name.as_deref())
+        .unwrap_or_else(|error| panic!("{error}"));
+    #[cfg(feature = "personal")]
+    personal::verify(config).expect("Invalid personal build");
+    let isolated = lab.is_some() || cfg!(feature = "personal");
+    #[cfg(any(feature = "lab-standalone", feature = "ssh-live"))]
+    {
+        assert!(
+            isolated && config.build.dev_url.is_none(),
+            "Invalid standalone lab configuration"
+        );
+        assert!(
+            context.assets().get(&"index.html".into()).is_some(),
+            "Missing lab UI"
+        );
+        // Verify the actual compiled context and P0 fixture checks before publishing.
+        // A distinct exit status cannot be mistaken for a normal app shutdown.
+        if let Some(arg) = std::env::args_os().nth(1) {
+            if arg == lab::PROFILE.verify_arg() {
+                std::process::exit(42);
+            }
+            if arg == "--verify-lab" || arg == "--verify-ssh-lab" {
+                std::process::exit(43);
+            }
+        }
+    }
+    if isolated {
+        for window in &mut context.config_mut().app.windows {
+            window.title = lab::PROFILE.title().into();
+            #[cfg(feature = "personal")]
+            if smoke {
+                window.visible = false;
+            }
+        }
+    }
+    let builder = tauri::Builder::default()
         .manage(embedded_terminal::EmbeddedTerminalState::default())
         .manage(SharedSettingsState::default())
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
@@ -493,14 +525,29 @@ fn main() {
                         & !tauri_plugin_window_state::StateFlags::DECORATIONS,
                 )
                 .build(),
-        )
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_autostart::init(
-            MacosLauncher::LaunchAgent,
-            None::<Vec<&'static str>>,
-        ))
-        .setup(|app| {
+        );
+    // Keep file pickers available for import and export.
+    let builder = if !isolated || cfg!(any(feature = "ssh-lab", feature = "ssh-live")) {
+        builder.plugin(tauri_plugin_dialog::init())
+    } else {
+        builder
+    };
+    let builder = if isolated {
+        builder
+    } else {
+        builder
+            .plugin(tauri_plugin_shell::init())
+            .plugin(tauri_plugin_autostart::init(
+                MacosLauncher::LaunchAgent,
+                None::<Vec<&'static str>>,
+            ))
+    };
+    builder
+        .setup(move |app| {
+            #[cfg(any(feature = "ssh-lab", feature = "ssh-live"))]
+            if app.try_state::<tauri_plugin_dialog::Dialog<tauri::Wry>>().is_none() {
+                return Err("SSH consent dialog unavailable".into());
+            }
             #[cfg(not(target_os = "macos"))]
             if let Some(main_window) = app.get_webview_window("main") {
                 let _ = main_window.set_decorations(false);
@@ -508,10 +555,12 @@ fn main() {
 
             // Settings
             let state = app.state::<SharedSettingsState>();
-            settings::initialize(app.handle(), state.inner())?;
+            settings::initialize(app.handle(), state.inner(), lab)?;
             shell::sync_close_to_tray_flag(settings::close_to_tray_enabled(state.inner()));
-            if let Err(error) = shell::setup_tray(app.handle()) {
-                eprintln!("tray icon unavailable: {error}");
+            if !isolated {
+                if let Err(error) = shell::setup_tray(app.handle()) {
+                    eprintln!("tray icon unavailable: {error}");
+                }
             }
 
             // Database
@@ -523,21 +572,62 @@ fn main() {
                 let conn = db_state.conn.lock().unwrap();
                 database::init_tables(&conn)?;
             }
+            let db_state = Arc::new(db_state);
+            app.manage(sources::Sources::new(&data_dir, db_state.clone(), isolated)?);
+            #[cfg(any(feature = "ssh-lab", feature = "ssh-live"))]
+            app.manage(ssh_lab::Backend::desktop(data_dir.clone(), isolated));
             app.manage(db_state);
+            #[cfg(feature = "personal")]
+            if smoke {
+                let view = settings::bootstrap(app.handle(), state.inner())?;
+                assert!(view.live_ssh && !view.simulations && view.sources.len() == 1);
+                assert!(view.settings.codex_home.is_none() && !view.sources[0].can_edit);
+                assert_eq!(view.version, "0.1.0-beta.2");
+                // Normal event-loop exit. Packaging also checks bootstrap output on disk.
+                app.handle().exit(0);
+            }
 
             Ok(())
         })
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
+                #[cfg(any(feature = "ssh-lab", feature = "ssh-live"))]
+                if window.label() == "main" {
+                    window.state::<ssh_lab::Backend>().shutdown();
+                }
                 window
                     .state::<embedded_terminal::EmbeddedTerminalState>()
                     .stop_all();
             }
             shell::handle_window_event(window, event);
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(lab::guard(isolated, tauri::generate_handler![
             // Desktop
             app_bootstrap,
+            #[cfg(feature = "personal")]
+            personal::personal_access,
+            #[cfg(not(feature = "ssh-live"))]
+            sources::simulation::ssh_lab_control,
+            #[cfg(any(feature = "ssh-lab", feature = "ssh-live"))]
+            ssh_lab::ssh_lab_remote,
+            #[cfg(any(feature = "ssh-lab", feature = "ssh-live"))]
+            ssh_lab::profiles::ssh_direct_profiles,
+            #[cfg(feature = "ssh-lab")]
+            ssh_lab::profiles::ssh_inspect_host,
+            #[cfg(feature = "ssh-lab")]
+            ssh_lab::profiles::ssh_prepare_offline,
+            #[cfg(any(feature = "ssh-lab", feature = "ssh-live"))]
+            ssh_lab::live::ssh_live_trust,
+            #[cfg(any(feature = "ssh-lab", feature = "ssh-live"))]
+            ssh_lab::live::ssh_personal_config,
+            #[cfg(not(feature = "ssh-live"))]
+            sources::ssh_profile_list,
+            #[cfg(not(feature = "ssh-live"))]
+            sources::ssh_profile_create,
+            #[cfg(not(feature = "ssh-live"))]
+            sources::ssh_profile_update,
+            #[cfg(not(feature = "ssh-live"))]
+            sources::ssh_profile_delete,
             app_settings_set,
             app_show_main_window,
             check_update,
@@ -575,7 +665,7 @@ fn main() {
             prompt_use,
             prompt_export,
             prompt_import,
-        ])
-        .run(tauri::generate_context!())
+        ]))
+        .run(context)
         .expect("error while running tauri application");
 }

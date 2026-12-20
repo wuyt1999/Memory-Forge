@@ -20,7 +20,6 @@ pub mod workbuddy;
 pub mod zcode;
 pub mod zed;
 
-use serde::Serialize;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
@@ -83,101 +82,10 @@ pub(crate) fn file_mtime_millis_string(path: &Path) -> Option<String> {
     Some(millis.to_string())
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ContentMatch {
-    pub snippet: String,
-    pub match_index: usize,
-    pub role: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionAgentGroup {
-    pub parent_session_id: Option<String>,
-    pub depth: Option<i32>,
-    pub nickname: Option<String>,
-    pub role: Option<String>,
-    pub path: Option<String>,
-    #[serde(default)]
-    pub orphaned: bool,
-    #[serde(default)]
-    pub children: Vec<SessionListItem>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionListItem {
-    pub platform: String,
-    pub session_key: String,
-    pub session_id: String,
-    pub display_title: String,
-    pub alias_title: String,
-    pub preview: String,
-    pub updated_at: String,
-    pub cwd: String,
-    pub editable: bool,
-    #[serde(default)]
-    pub content_matches: Vec<ContentMatch>,
-    #[serde(default)]
-    pub total_content_matches: usize,
-    #[serde(default)]
-    pub favorite: bool,
-    /// Optional badge shown on session cards, e.g. `CLI` for conversations
-    /// that only have a transcript in the Antigravity CLI store.
-    #[serde(default)]
-    pub source_label: String,
-    #[serde(default)]
-    pub agent_group: Option<SessionAgentGroup>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ToolCallBlock {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub status: String,
-    pub input: Option<String>,
-    pub output: Option<String>,
-    pub error: Option<String>,
-    pub started_at: Option<String>,
-    pub ended_at: Option<String>,
-    pub source_meta: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TimelineBlock {
-    pub id: String,
-    pub role: String,
-    pub content: String,
-    pub editable: bool,
-    pub edit_target: String,
-    pub source_meta: serde_json::Value,
-    #[serde(default)]
-    pub tool_calls: Vec<ToolCallBlock>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionDetail {
-    pub platform: String,
-    pub session_key: String,
-    pub session_id: String,
-    pub title: String,
-    pub alias_title: String,
-    pub cwd: String,
-    pub commands: HashMap<String, String>,
-    pub blocks: Vec<TimelineBlock>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionListResult {
-    pub total: usize,
-    pub items: Vec<SessionListItem>,
-}
+pub use memory_forge_session_core::{
+    tool_text_from_str, tool_text_from_value, ContentMatch, SessionAgentGroup, SessionDetail,
+    SessionListItem, SessionListResult, TimelineBlock, ToolCallBlock,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionKey {
@@ -199,6 +107,11 @@ impl SessionKey {
 }
 
 pub trait PlatformAdapter: Send + Sync {
+    /// Opt in for the archive view only. Returns keys owned by the source.
+    fn include_native_archives(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
     fn list_sessions(
         &self,
         alias_map: &HashMap<String, String>,
@@ -230,7 +143,25 @@ pub trait PlatformAdapter: Send + Sync {
         session_key: &str,
         alias_map: &HashMap<String, String>,
     ) -> Result<SessionDetail, String>;
+    fn read_selection(
+        &self,
+        session_key: &str,
+        alias_map: &HashMap<String, String>,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> Result<SessionDetail, String> {
+        self.get_session_detail(session_key, alias_map)
+    }
     fn update_message(&self, edit_target: &str, new_content: &str) -> Result<String, String>;
+
+    /// Positional adapters can recheck the value inside their write snapshot.
+    fn update_message_checked(
+        &self,
+        edit_target: &str,
+        new_content: &str,
+        _expected: Option<&str>,
+    ) -> Result<String, String> {
+        self.update_message(edit_target, new_content)
+    }
     fn replace_tool_call(
         &self,
         _session_key: &str,
@@ -465,38 +396,19 @@ pub fn read_head_tail_lines(
     Ok((head, tail))
 }
 
-pub fn tool_text_from_value(value: &serde_json::Value, max_chars: usize) -> Option<String> {
-    if value.is_null() {
-        return None;
-    }
-
-    let raw = value.as_str().map(ToString::to_string).unwrap_or_else(|| {
-        serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
-    });
-
-    tool_text_from_str(&raw, max_chars)
-}
-
-pub fn tool_text_from_str(value: &str, max_chars: usize) -> Option<String> {
-    if value.is_empty() {
-        return None;
-    }
-
-    let char_count = value.chars().count();
-    if char_count <= max_chars {
-        return Some(value.to_string());
-    }
-
-    let truncated: String = value.chars().take(max_chars).collect();
-    Some(format!(
-        "{truncated}\n\n[truncated: showing first {max_chars} chars of {char_count}]"
-    ))
-}
-
 pub fn get_adapter(
     platform: &str,
     settings: &AppSettings,
 ) -> Result<Box<dyn PlatformAdapter>, String> {
+    #[cfg(feature = "personal")]
+    crate::personal::require_root(settings, platform)?;
+    if let Some(lab) = &settings.lab {
+        if platform != "codex" {
+            return Err("Only synthetic Codex sessions are available in lab profiles".into());
+        }
+        lab.validate()?;
+        return Ok(Box::new(codex::CodexPlatform::for_lab(lab.clone())));
+    }
     let home = dirs::home_dir().ok_or("Cannot determine home directory")?;
     match platform {
         "claude" => {
@@ -508,14 +420,17 @@ pub fn get_adapter(
             Ok(Box::new(claude::ClaudePlatform::new(path)))
         }
         "codex" => {
-            let path = settings
-                .codex_home
-                .as_ref()
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
-                .unwrap_or_else(|| home.join(".codex"));
+            let path = codex::home(settings, &home);
             let project_root = settings.codex_project_root.as_ref().map(PathBuf::from);
-            Ok(Box::new(codex::CodexPlatform::new(path, project_root)))
+            let adapter = codex::CodexPlatform::new(path, project_root);
+            #[cfg(feature = "personal")]
+            let adapter = {
+                let mut scoped = adapter;
+                scoped.revoked = settings.revoked.clone();
+                scoped.grant_write = settings.local_access.as_ref().is_some_and(|g| g.writable);
+                scoped
+            };
+            Ok(Box::new(adapter))
         }
         "cursor" => {
             let path = settings

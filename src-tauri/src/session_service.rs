@@ -13,6 +13,7 @@ use crate::platforms::{
     SessionListItem, SessionListResult,
 };
 use crate::settings::AppSettings;
+use crate::platforms::codex::metadata::{Catalog, Native};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,6 +80,8 @@ pub struct SearchIndexStatus {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionListResponse {
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub codex_metadata: HashMap<String, Native>,
     pub total: usize,
     pub items: Vec<SessionListItem>,
     pub search_index: SearchIndexStatus,
@@ -206,7 +209,8 @@ fn dashboard_platform_summary(
         Some(&summary_cache),
     );
     let total = result.total;
-    let items = result.items;
+    let mut items = result.items;
+    Catalog::for_source(platform_name, settings, None).decorate(&mut items, &mut HashMap::new());
     eprintln!(
         "[perf] dashboard({platform_name}) list ({total} active): {:?}",
         tp.elapsed()
@@ -234,10 +238,24 @@ pub fn session_list(
     offset: usize,
     show_archived: bool,
 ) -> Result<SessionListResponse, String> {
+    #[cfg(feature = "personal")]
+    if settings.codex_home.is_none() {
+        return Ok(SessionListResponse {
+            codex_metadata: HashMap::new(),
+            total: 0,
+            items: Vec::new(),
+            search_index: SearchIndexStatus::default(),
+        });
+    }
     let t0 = Instant::now();
-    let adapter = platforms::get_adapter(platform, settings)?;
+    let mut adapter = platforms::get_adapter(platform, settings)?;
+    let catalog = Catalog::for_source(platform, settings, None);
+    let mut codex_metadata = HashMap::new();
     let aliases = database::get_alias_map(&db.conn, platform)?;
-    let archived = database::get_flagged_keys(&db.conn, platform, "archived").unwrap_or_default();
+    let mut archived = database::get_flagged_keys(&db.conn, platform, "archived").unwrap_or_default();
+    if show_archived {
+        archived.extend(adapter.include_native_archives());
+    }
     let favorites = database::get_flagged_keys(&db.conn, platform, "favorite").unwrap_or_default();
     eprintln!("[perf] session_list({platform}) init: {:?}", t0.elapsed());
 
@@ -284,7 +302,8 @@ pub fn session_list(
         } else {
             HashMap::new()
         };
-        let all_items = apply_flags(result.items, &archived, &favorites, show_archived);
+        let mut all_items = apply_flags(result.items, &archived, &favorites, show_archived);
+        catalog.decorate(&mut all_items, &mut codex_metadata);
         let mut matched_keys = HashSet::new();
         let mut filtered: Vec<SessionListItem> = all_items
             .iter()
@@ -293,6 +312,8 @@ pub fn session_list(
             .filter_map(|item| {
                 let title_match = [
                     item.display_title.as_str(),
+                    codex_metadata.get(&item.session_key).and_then(|m| m.project_name.as_deref()).unwrap_or(""),
+                    codex_metadata.get(&item.session_key).and_then(|m| m.title.as_deref()).unwrap_or(""),
                     item.preview.as_str(),
                     item.cwd.as_str(),
                     item.session_id.as_str(),
@@ -314,7 +335,9 @@ pub fn session_list(
                         content_entries_to_matches(indexed.entries.clone(), &needle);
                     matched_keys.insert(item.session_key.clone());
                     Some(item)
-                } else if !content_index_supported(platform) {
+                } else if !content_index_supported(platform)
+                    || (platform == "codex" && (item.source_label == "Zstd" || item.source_label == "Codex archive"))
+                {
                     let content_matches = adapter.content_search(&item.session_key, &needle);
                     if content_matches.is_empty() {
                         None
@@ -359,12 +382,15 @@ pub fn session_list(
             .unwrap_or(SEARCH_PAGE_SIZE)
             .clamp(1, SEARCH_PAGE_SIZE_MAX);
         let end = (start + page_size).min(total);
-        let items = filtered.drain(start..end).collect();
+        let mut items: Vec<_> = filtered.drain(start..end).collect();
+        codex_metadata.clear();
+        catalog.decorate(&mut items, &mut codex_metadata);
 
         let search_index = schedule_content_index_warmup(settings, platform, &db.db_path);
 
         eprintln!("[perf] session_list({platform}) total: {:?}", t0.elapsed());
         Ok(SessionListResponse {
+            codex_metadata,
             total,
             items,
             search_index,
@@ -373,7 +399,7 @@ pub fn session_list(
         let t1 = Instant::now();
         // For non-search: load enough to fill the page after filtering
         let summary_cache = database::SessionSummaryCache::new(&db.conn);
-        let page_result = list_sessions_page(
+        let mut page_result = list_sessions_page(
             adapter.as_ref(),
             &aliases,
             limit,
@@ -390,7 +416,9 @@ pub fn session_list(
         );
         eprintln!("[perf] session_list({platform}) total: {:?}", t0.elapsed());
         let search_index = schedule_content_index_warmup(settings, platform, &db.db_path);
+        catalog.decorate(&mut page_result.items, &mut codex_metadata);
         Ok(SessionListResponse {
+            codex_metadata,
             total: page_result.total,
             items: page_result.items,
             search_index,
@@ -659,6 +687,11 @@ fn schedule_content_index_warmup(
             ..Default::default()
         };
     };
+    // Packed Codex files are searched on demand, never marked as indexed.
+    let mut session_keys = session_keys;
+    if platform == "codex" {
+        session_keys.retain(|session| !session.key.ends_with(".jsonl.zst"));
+    }
     let total = session_keys.len();
     let job_key = format!("{db_path}\u{1f}{platform}");
     {
@@ -699,6 +732,8 @@ fn schedule_content_index_warmup(
         let index = database::SessionContentIndex::new(&db.conn);
         let mut indexed = 0usize;
         for session_key in session_keys {
+            #[cfg(feature = "personal")]
+            if settings.revoked.load(std::sync::atomic::Ordering::Acquire) { break; }
             if adapter.warm_content_index(&session_key.key, Some(&index)) {
                 indexed += 1;
             }
@@ -766,10 +801,26 @@ pub fn session_detail(
     platform: &str,
     session_key: &str,
 ) -> Result<SessionDetail, String> {
+    selected_detail(db, settings, platform, session_key, &|| false)
+}
+
+pub fn selected_detail(
+    db: &DbState,
+    settings: &AppSettings,
+    platform: &str,
+    session_key: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<SessionDetail, String> {
     let t0 = Instant::now();
     let adapter = platforms::get_adapter(platform, settings)?;
     let aliases = database::get_alias_map(&db.conn, platform)?;
-    let detail = adapter.get_session_detail(session_key, &aliases)?;
+    let mut detail = adapter.read_selection(session_key, &aliases, cancelled)?;
+    if platform == "codex" && detail.alias_title.is_empty() {
+        let catalog = Catalog::for_source(platform, settings, Some(&detail.session_id));
+        if let Some(name) = catalog.resolve(&detail.session_id, session_key, &detail.cwd).title {
+            detail.title = name;
+        }
+    }
     eprintln!(
         "[perf] session_detail({platform}) {} blocks: {:?}",
         detail.blocks.len(),
@@ -827,7 +878,7 @@ pub fn session_set_alias(
 /// different message once another program has rewritten the file.
 const POSITIONAL_EDIT_PLATFORMS: &[&str] = &["claude", "codebuddy", "codex", "kiro", "grok", "qwen"];
 
-const STALE_MESSAGE_ERROR: &str =
+pub(crate) const STALE_MESSAGE_ERROR: &str =
     "This message changed on disk after it was loaded. Reload the session and try again.";
 
 pub fn session_edit_message(
@@ -841,6 +892,13 @@ pub fn session_edit_message(
 ) -> Result<(), String> {
     let adapter = platforms::get_adapter(platform, settings)?;
 
+    if platform == "codex"
+        && (expected_content.is_none()
+            || edit_target.split_once("::").map(|(key, _)| key) != Some(session_key))
+    {
+        return Err(STALE_MESSAGE_ERROR.to_string());
+    }
+    crate::lab::check_target(settings, session_key, edit_target)?;
     if let Some(expected) = expected_content {
         if POSITIONAL_EDIT_PLATFORMS.contains(&platform) {
             let detail = adapter.get_session_detail(session_key, &HashMap::new())?;
@@ -854,7 +912,7 @@ pub fn session_edit_message(
         }
     }
 
-    let old_content = adapter.update_message(edit_target, content)?;
+    let old_content = adapter.update_message_checked(edit_target, content, expected_content)?;
     if let Err(error) = database::insert_edit_log(
         &db.conn,
         platform,
@@ -864,10 +922,27 @@ pub fn session_edit_message(
         content,
     ) {
         // Without a log entry the edit could not be undone from the app.
-        let _ = adapter.update_message(edit_target, &old_content);
+        if let Err(rollback) = adapter.update_message_checked(edit_target, &old_content, Some(content)) {
+            return Err(format!("{error}. Rollback failed: {rollback}"));
+        }
         return Err(error);
     }
+    refresh_codex_index(db, adapter.as_ref(), platform, session_key);
     Ok(())
+}
+
+// The background scan is throttled. Reindex only the edited rollout in its own
+// source, so searching immediately after an edit or a restore sees the new bytes.
+fn refresh_codex_index(
+    db: &DbState,
+    adapter: &dyn platforms::PlatformAdapter,
+    platform: &str,
+    key: &str,
+) {
+    if platform == "codex" {
+        let index = database::SessionContentIndex::new(&db.conn);
+        adapter.warm_content_index(key, Some(&index));
+    }
 }
 
 const TOOL_EDIT_TARGET_PREFIX: &str = "tool-call::";
@@ -921,6 +996,12 @@ pub fn session_erase_messages(
     targets: &[EraseTarget],
 ) -> Result<BatchEraseResult, String> {
     let adapter = platforms::get_adapter(platform, settings)?;
+    for target in targets {
+        if platform == "codex" && target.edit_target.split_once("::").map(|(key, _)| key) != Some(session_key) {
+            return Err(STALE_MESSAGE_ERROR.to_string());
+        }
+        crate::lab::check_target(settings, session_key, &target.edit_target)?;
+    }
     let total = targets.len();
     if POSITIONAL_EDIT_PLATFORMS.contains(&platform) {
         let detail = adapter.get_session_detail(session_key, &HashMap::new())?;
@@ -938,7 +1019,7 @@ pub fn session_erase_messages(
     let mut erased = 0;
     for target in targets {
         let outcome = adapter
-            .update_message(&target.edit_target, "")
+            .update_message_checked(&target.edit_target, "", Some(&target.expected_content))
             .and_then(|old_content| {
                 database::insert_edit_log(
                     &db.conn,
@@ -949,11 +1030,14 @@ pub fn session_erase_messages(
                     "",
                 )
                 .map_err(|error| {
-                    let _ = adapter.update_message(&target.edit_target, &old_content);
+                    if let Err(rollback) = adapter.update_message_checked(&target.edit_target, &old_content, Some("")) {
+                        return format!("{error}. Rollback failed: {rollback}");
+                    }
                     error
                 })
             });
         if let Err(error) = outcome {
+            refresh_codex_index(db, adapter.as_ref(), platform, session_key);
             return Ok(BatchEraseResult {
                 erased,
                 total,
@@ -961,6 +1045,9 @@ pub fn session_erase_messages(
             });
         }
         erased += 1;
+    }
+    if erased > 0 {
+        refresh_codex_index(db, adapter.as_ref(), platform, session_key);
     }
     Ok(BatchEraseResult {
         erased,
@@ -1028,7 +1115,7 @@ pub fn session_restore_message(
         &log.edit_target,
         &log.old_content,
         session_key,
-        None,
+        (platform == "codex").then_some(log.new_content.as_str()),
     )
 }
 

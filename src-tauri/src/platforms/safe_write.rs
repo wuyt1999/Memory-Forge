@@ -19,7 +19,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -121,19 +121,54 @@ impl SourceSnapshot {
         new_bytes: &[u8],
         backup_root: Option<&Path>,
     ) -> Result<(), String> {
-        if new_bytes == self.bytes.as_slice() {
-            return Ok(());
-        }
         match fingerprint(&self.path) {
             Ok(current) if current == self.fingerprint => {}
             _ => return Err(busy_error(&self.path)),
+        }
+        // Keep the verified handle through backup, mutation and sync. Windows
+        // sharing also refuses an existing writer or a concurrent rename.
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(1); // FILE_SHARE_READ
+        }
+        let mut file = options.open(&self.path)
+            .map_err(|error| format!("cannot open '{}' for editing: {error}", self.path.display()))?;
+        #[cfg(not(windows))]
+        file.try_lock().map_err(|_| busy_error(&self.path))?;
+        let check = || busy_error(&self.path);
+        let mut buffer = [0u8; 32 * 1024];
+        for chunk in self.bytes.chunks(buffer.len()) {
+            let part = &mut buffer[..chunk.len()];
+            file.read_exact(part).map_err(|_| check())?;
+            if part != chunk {
+                return Err(check());
+            }
+        }
+        if file.read(&mut buffer[..1]).map_err(|_| check())? != 0 {
+            return Err(check());
+        }
+        if new_bytes == self.bytes.as_slice() {
+            return Ok(());
+        }
+        #[cfg(feature = "personal")]
+        {
+            let root = backup_root.ok_or("Missing personal backup directory")?;
+            if root.try_exists().map_err(|e| e.to_string())? && !crate::lab::plain_metadata(root)?.is_dir() {
+                return Err("Invalid personal backup directory".into());
+            }
         }
         if let Some(root) = backup_root {
             if claim_backup(&self.path) {
                 write_backup(root, &self.path, &self.bytes)?;
             }
         }
-        write_in_place(&self.path, &self.bytes, new_bytes)
+        if fingerprint(&self.path).ok().as_ref() != Some(&self.fingerprint) {
+            return Err(check());
+        }
+        write_in_place(file, &self.path, &self.bytes, new_bytes)
     }
 }
 
@@ -144,14 +179,13 @@ fn busy_error(path: &Path) -> String {
     )
 }
 
-fn write_in_place(path: &Path, old_bytes: &[u8], new_bytes: &[u8]) -> Result<(), String> {
+fn write_in_place(mut file: fs::File, path: &Path, old_bytes: &[u8], new_bytes: &[u8]) -> Result<(), String> {
     let unchanged = old_bytes
         .iter()
         .zip(new_bytes)
         .take_while(|(old, new)| old == new)
         .count();
     (|| -> std::io::Result<()> {
-        let mut file = fs::OpenOptions::new().write(true).open(path)?;
         file.seek(SeekFrom::Start(unchanged as u64))?;
         file.write_all(&new_bytes[unchanged..])?;
         file.set_len(new_bytes.len() as u64)?;
@@ -170,15 +204,30 @@ fn write_backup(root: &Path, source: &Path, bytes: &[u8]) -> Result<(), String> 
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "session".to_string());
-    let millis = SystemTime::now()
+    let mut millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis())
         .unwrap_or_default();
 
-    let backup = root.join(format!("{prefix}-{name}.{millis:013}.bak"));
-    fs::write(&backup, bytes)
-        .map_err(|error| format!("cannot write backup '{}': {error}", backup.display()))?;
+    // Rapid saves can share the same millisecond. Never truncate a previous backup.
+    let (backup, mut output) = loop {
+        let path = root.join(format!("{prefix}-{name}.{millis:013}.bak"));
+        match fs::File::create_new(&path) {
+            Ok(file) => break (path, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => millis += 1,
+            Err(error) => return Err(format!("cannot create backup '{}': {error}", path.display())),
+        }
+    };
+    let result = output.write_all(bytes).and_then(|_| output.sync_all());
+    drop(output);
+    if let Err(error) = result {
+        let _ = fs::remove_file(&backup);
+        return Err(format!("cannot write backup '{}': {error}", backup.display()));
+    }
 
+    if cfg!(feature = "personal") {
+        return Ok(());
+    }
     let own_prefix = format!("{prefix}-{name}.");
     let mut existing: Vec<PathBuf> = fs::read_dir(root)
         .map(|entries| {
@@ -629,13 +678,17 @@ impl JsonlEditor {
         out
     }
 
-    pub fn commit(mut self) -> Result<(), String> {
+    pub fn commit(self) -> Result<(), String> {
+        self.commit_with_root(BACKUP_ROOT.get().map(PathBuf::as_path))
+    }
+
+    pub(crate) fn commit_with_root(mut self, root: Option<&Path>) -> Result<(), String> {
         let rendered = self.render();
         let snapshot = self
             .snapshot
             .take()
             .ok_or_else(|| "JSONL editor is not backed by a file".to_string())?;
-        snapshot.replace(rendered.as_bytes())
+        snapshot.replace_with_backup_root(rendered.as_bytes(), root)
     }
 }
 
@@ -747,7 +800,6 @@ mod tests {
                 .expect("read")
                 .replace_with_backup_root(format!("v{round}-edited").as_bytes(), Some(&backups))
                 .expect("replace");
-            std::thread::sleep(std::time::Duration::from_millis(3));
         }
 
         assert_eq!(fs::read_to_string(&file).unwrap(), "v4-edited");
@@ -798,6 +850,39 @@ mod tests {
             .expect("replace");
         assert_eq!(kept_backups(), vec!["v0", "v5"]);
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn same_size_rewrite_with_restored_mtime_and_backup_failure_are_safe() {
+        let root = temp_dir("conflict");
+        let path = root.join("session.jsonl");
+        fs::write(&path, b"aaaa").unwrap();
+        let snap = SourceSnapshot::read(&path).unwrap();
+        let stamp = snap.fingerprint.modified.unwrap();
+        fs::write(&path, b"bbbb").unwrap();
+        fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
+        assert_eq!(fingerprint(&path).unwrap(), snap.fingerprint);
+        assert!(snap.replace_with_backup_root(b"edited", Some(&root)).is_err());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let fresh = SourceSnapshot::read(&path).unwrap();
+        assert!(fresh.replace_with_backup_root(b"edited", Some(&path)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"bbbb");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn already_open_writer_blocks_replacement() {
+        let root = temp_dir("writer");
+        let path = root.join("session.jsonl");
+        fs::write(&path, b"before").unwrap();
+        let writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        #[cfg(not(windows))]
+        writer.try_lock().unwrap();
+        let snap = SourceSnapshot::read(&path).unwrap();
+        assert!(snap.replace_with_backup_root(b"after", None).is_err());
+        drop(writer);
+        assert_eq!(fs::read(&path).unwrap(), b"before");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

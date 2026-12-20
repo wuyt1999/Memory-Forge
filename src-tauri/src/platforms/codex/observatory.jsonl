@@ -1,0 +1,5 @@
+{"timestamp": "2026-01-01T12:00:00Z", "type": "session_meta", "payload": {"id": "019b76da-a800-7000-8000-000000000052", "cwd": "/lab/observatory"}}
+{"timestamp": "2026-01-01T12:01:00Z", "type": "event_msg", "payload": {"type": "user_message", "message": "压缩样例 · 如何观察冬季星空？"}}
+{"timestamp": "2026-01-01T12:02:00Z", "type": "event_msg", "payload": {"type": "agent_message", "message": "先远离强光，让眼睛适应黑暗，再寻找猎户座腰带上的三颗亮星。"}}
+{"timestamp": "2026-01-01T12:03:00Z", "type": "event_msg", "payload": {"type": "user_message", "message": "怎样在夜空中辨认方向？"}}
+{"timestamp": "2026-01-01T12:04:00Z", "type": "event_msg", "payload": {"type": "agent_message", "message": "在北半球，可以借助北斗七星找到北极星，判断北方。"}}

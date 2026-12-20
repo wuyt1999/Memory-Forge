@@ -1,0 +1,7 @@
+{
+  "productName": "Memory Forge",
+  "identifier": "io.yutian.memoryforge",
+  "version": "0.1.0-beta.2",
+  "bundle": { "active": false, "publisher": "Yutian" },
+  "build": { "devUrl": null }
+}
