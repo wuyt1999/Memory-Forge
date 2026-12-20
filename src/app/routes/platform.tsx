@@ -4,6 +4,9 @@ import { useDesktop } from "@/features/desktop/provider";
 import { EditLogPanel } from "@/features/session/edit-log-panel";
 import { SessionDetail } from "@/features/session/session-detail";
 import { SessionList } from "@/features/session/session-list";
+import { isLab } from "@/features/sources/model";
+import { type RemoteActions, RemoteActionsContext } from "@/features/sources/remote-message-actions";
+import { RemoteSessionList } from "@/features/sources/remote-session-list";
 import { cn } from "@/lib/utils";
 
 const NARROW_VIEWPORT_QUERY = "(max-width: 767px)";
@@ -11,7 +14,10 @@ let railAutoCollapsed = false;
 
 export default function PlatformPage() {
   const { platform } = useParams<{ platform?: string }>();
-  const { state, dispatch } = useDesktop();
+  const { state, dispatch, source } = useDesktop();
+  const remote = isLab(source.id);
+  const [actions, setActions] = useState<RemoteActions | null>(null);
+  const [editSlot, setEditSlot] = useState<HTMLDivElement | null>(null);
   const [railWidth, setRailWidth] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem("memory-forge.rail-width"));
@@ -81,7 +87,7 @@ export default function PlatformPage() {
             "transition-[width] duration-150"
         )}
       >
-        <SessionList />
+        {remote ? <RemoteSessionList editSlot={editSlot} register={setActions} /> : <SessionList />}
         {!state.railCollapsed && (
           /* Right Edge Column Resize Sash */
           <div
@@ -152,8 +158,10 @@ export default function PlatformPage() {
         )}
       </div>
 
-      <SessionDetail />
-      <EditLogPanel />
+      <RemoteActionsContext.Provider value={remote ? actions : null}>
+        <SessionDetail editSlotRef={remote ? setEditSlot : undefined} />
+      </RemoteActionsContext.Provider>
+      {!remote && <EditLogPanel />}
     </div>
   );
 }

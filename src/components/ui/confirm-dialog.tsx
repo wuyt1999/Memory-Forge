@@ -1,5 +1,5 @@
 import { useState, useCallback } from "react"
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogBody, DialogFooter } from "./dialog"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogBody, DialogFooter } from "./dialog"
 import { Button } from "./button"
 import { AlertTriangle } from "lucide-react"
 import { useDesktop } from "@/features/desktop/provider"
@@ -42,7 +42,7 @@ export function ConfirmDialog({
           </DialogTitle>
         </DialogHeader>
         <DialogBody className="py-4">
-          <p className="text-sm text-muted-foreground leading-relaxed">{description}</p>
+          <DialogDescription className="text-sm text-muted-foreground leading-relaxed">{description}</DialogDescription>
         </DialogBody>
         <DialogFooter className="flex justify-end gap-2">
           <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>

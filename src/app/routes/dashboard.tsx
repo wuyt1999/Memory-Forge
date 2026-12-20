@@ -8,7 +8,6 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router";
 import { formatWorkspaceShortName } from "@/components/layout/shell-layout";
-import { api } from "@/features/desktop/api";
 import { useDesktop } from "@/features/desktop/provider";
 import {
   getPlatformBadgeStyle,
@@ -43,7 +42,7 @@ const ALL_21_PLATFORMS = [
 
 export default function DashboardPage() {
   const navigate = useNavigate();
-  const { snapshot, t, state, dispatch } = useDesktop();
+  const { api, snapshot, t, state, dispatch } = useDesktop();
   const { terminals } = useTerminal();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -226,6 +225,7 @@ export default function DashboardPage() {
               <span>{allPtyList.length}</span>
             </div>
             <button
+              disabled={!api.source.localTools}
               type="button"
               onClick={() =>
                 dispatch({ type: "setPtyBayOpen", payload: !state.ptyBayOpen })

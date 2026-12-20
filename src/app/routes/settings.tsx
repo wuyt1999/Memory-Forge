@@ -1,3 +1,5 @@
+import { LocalAccess } from "@/features/sources/personal";
+import { sourceCapabilities } from "@/features/sources/model";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   Check,
@@ -14,6 +16,9 @@ import { type ComponentType, useState } from "react";
 import { Link } from "react-router";
 import { localeCatalog, themeCatalog } from "@/features/desktop/catalog";
 import { useDesktop } from "@/features/desktop/provider";
+import { DirectProfilesPanel } from "@/features/sources/direct-profiles-panel";
+import { RemotePanel } from "@/features/sources/remote-panel";
+import { ServerPanel } from "@/features/sources/server-panel";
 import { cn } from "@/lib/utils";
 
 const PLATFORM_ITEMS = [
@@ -76,6 +81,7 @@ function getDesktopPlatform(): keyof typeof TERMINAL_OPTIONS {
 export default function SettingsPage() {
   const {
     snapshot,
+    remote,
     resolvedTheme,
     loading,
     saving,
@@ -99,6 +105,7 @@ export default function SettingsPage() {
     );
   }
 
+  const { simulations } = sourceCapabilities(snapshot);
   const visiblePlatforms = snapshot.settings.visiblePlatforms ?? [
     "claude",
     "codex",
@@ -172,6 +179,19 @@ export default function SettingsPage() {
             </Link>
           </div>
         </div>
+
+        {simulations && (
+          <section className="hud-panel p-4 text-xs">
+            <h2 className={cn("font-bold", snapshot.sshLab ? "text-[var(--cyan-fg)]" : "text-[var(--forge-fg)]")}>
+              {t(snapshot.sshLab ? remote.badge : "hud.labMode")}
+            </h2>
+            <p className="my-2">{t(snapshot.sshLab ? remote.description : "hud.labDescription")}</p>
+            <code className="break-all">{snapshot.settings.codexHome}</code>
+          </section>
+        )}
+
+        <PersonalSettings />
+        <ServerSettings />
 
         {/* 1. Dual Precision HUD Theme + Language */}
         <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
@@ -261,6 +281,7 @@ export default function SettingsPage() {
               </span>
               <select
                 className="hud-mono rounded-[4px] border border-[var(--line-strong)] bg-[var(--bg-void)] px-2.5 py-1 text-xs text-[var(--text-hi)] outline-none"
+                disabled={snapshot.isolated}
                 onChange={(e) =>
                   void updateSettings({ preferredTerminal: e.target.value })
                 }
@@ -287,6 +308,7 @@ export default function SettingsPage() {
             <HudToggleRow
               checked={snapshot.settings.closeToTrayOnClose}
               desc={t("closeBehaviorDesc")}
+              disabled={snapshot.isolated}
               label={t("closeBehavior")}
               onToggle={setCloseToTrayOnClose}
             />
@@ -307,11 +329,12 @@ export default function SettingsPage() {
               label={t("reduceMotion")}
               onToggle={setReduceMotion}
             />
+            <ConversationPreferences />
           </div>
         </section>
 
         {/* 3. Platform Visibility & Priority */}
-        <section className="hud-panel p-4">
+        <section className="hud-panel p-4" hidden={snapshot.isolated}>
           <HudSectionHead
             desc={t("hud.adapterEnableDesc")}
             icon={SlidersHorizontal}
@@ -366,7 +389,7 @@ export default function SettingsPage() {
         </section>
 
         {/* 4. Custom Adapter Data Paths (All 21 Platforms) */}
-        <section className="hud-panel p-4">
+        <section className="hud-panel p-4" hidden={snapshot.isolated}>
           <HudSectionHead
             desc={t("platformPathsDesc")}
             icon={FolderOpen}
@@ -556,6 +579,31 @@ function HudSectionHead({
   );
 }
 
+function ConversationPreferences() {
+  const { snapshot, t, updateSettings } = useDesktop();
+  if (!snapshot) {
+    return null;
+  }
+  return (
+    <>
+      <HudToggleRow
+        checked={snapshot.settings.foldCodexReplies ?? true}
+        desc={t("foldCodexRepliesDesc")}
+        label={t("foldCodexReplies")}
+        onToggle={(foldCodexReplies) => updateSettings({ foldCodexReplies })}
+      />
+      {sourceCapabilities(snapshot).live && (
+        <HudToggleRow
+          checked={snapshot.settings.hideUntitledRemote ?? true}
+          desc={t("hideUntitledRemoteDesc")}
+          label={t("hideUntitledRemote")}
+          onToggle={(hideUntitledRemote) => updateSettings({ hideUntitledRemote })}
+        />
+      )}
+    </>
+  );
+}
+
 function HudToggleRow({
   checked,
   label,
@@ -587,6 +635,7 @@ function HudToggleRow({
         </p>
       </div>
       <button
+        aria-label={label}
         aria-checked={checked}
         className="toggle-track shrink-0"
         data-state={checked ? "on" : "off"}
@@ -671,6 +720,33 @@ function HudPathRow({
           <FolderOpen className="size-3.5" />
         </button>
       </div>
+    </div>
+  );
+}
+
+function ServerSettings() {
+  const { snapshot, remote } = useDesktop();
+  const { live, simulations } = sourceCapabilities(snapshot);
+  if (!(live || simulations)) {
+    return null;
+  }
+  return (
+    <div className="grid scroll-mt-4 gap-3.5" id="servers">
+      {live && <DirectProfilesPanel />}
+      {remote.panelVisible && <RemotePanel />}
+      {simulations && <ServerPanel />}
+    </div>
+  );
+}
+
+function PersonalSettings() {
+  const { snapshot } = useDesktop();
+  if (!snapshot?.personal) {
+    return null;
+  }
+  return (
+    <div id="local-access">
+      <LocalAccess access={snapshot.personal} key={JSON.stringify(snapshot.personal)} />
     </div>
   );
 }

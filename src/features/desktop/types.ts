@@ -17,6 +17,8 @@ export type DesktopSettings = {
   closeToTrayOnClose: boolean;
   launchOnStartup: boolean;
   reduceMotion: boolean;
+  foldCodexReplies: boolean;
+  hideUntitledRemote: boolean;
   claudeHome: string | null;
   codexHome: string | null;
   codexProjectRoot: string | null;
@@ -46,7 +48,22 @@ export type DesktopSettings = {
 
 export type DesktopSettingsPatch = Partial<DesktopSettings>;
 
+export interface PersonalStatus {
+  available: boolean;
+  configured: boolean;
+  home: string | null;
+  suggested: string;
+  writable: boolean;
+}
+
 export type DesktopSnapshot = {
+  personal?: PersonalStatus;
+  sshProfilesUnavailable?: boolean;
+  sources?: import("@/features/sources/model").SessionSource[];
+  isolated?: boolean;
+  sshLab?: boolean;
+  liveSsh?: boolean;
+  simulations?: boolean;
   appName: string;
   version: string;
   runtime: "tauri" | "web-preview";
@@ -83,7 +100,18 @@ export type ToolCallBlock = {
   sourceMeta: Record<string, unknown>;
 };
 
+export interface NativeCodexMetadata {
+  archiveConflict: boolean;
+  projectId: string | null;
+  projectName: string | null;
+  projectSource: "explicit" | "root" | "ambiguous" | "cwd";
+  title: string | null;
+  titleConflict: boolean;
+  titleSource: "index" | "state" | "cleared" | "missing";
+}
+
 export type Session = {
+  codexMetadata?: NativeCodexMetadata;
   platform: string;
   sessionKey: string;
   sessionId: string;
@@ -120,6 +148,11 @@ export type TimelineBlock = {
 };
 
 export type SessionDetail = {
+  remoteView?: {
+    edge: "latest" | "earliest";
+    more: boolean;
+    generation: number;
+  };
   platform: string;
   sessionKey: string;
   sessionId: string;
@@ -136,6 +169,7 @@ export type EditorTarget = {
 };
 
 export type SessionListResult = {
+  codexMetadata?: Record<string, NativeCodexMetadata>;
   total: number;
   items: Session[];
   searchIndex: {
@@ -203,6 +237,7 @@ export type EditLogEntry = {
 };
 
 export type SessionStatus = {
+  check?: { id: number; key: string; result: "pending" | "verified" | "mismatch" | "unread" | "partial"; compacted?: boolean; logFailed?: boolean };
   tone: "success" | "error";
   message: string;
 };
@@ -294,6 +329,7 @@ export type AppState = {
 };
 
 export type AppAction =
+  | { type: "finishCodexWrite"; id: number; status: SessionStatus; detail?: SessionDetail; logs?: EditLogEntry[]; clearDraft?: string }
   | { type: "setCurrentPlatform"; payload: string }
   | { type: "setSelectedSessionPlatform"; payload: string | null }
   | { type: "setWorkspaceFilter"; payload: string }

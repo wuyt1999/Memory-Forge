@@ -1,3 +1,4 @@
+import { useDesktop } from "@/features/desktop/provider";
 import {
   createContext,
   useCallback,
@@ -10,7 +11,6 @@ import {
 } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { isTauri } from "@tauri-apps/api/core";
-import { api } from "@/features/desktop/api";
 import type {
   EmbeddedTerminalEvent,
   EmbeddedTerminalSession,
@@ -80,6 +80,7 @@ function errorMessage(error: unknown) {
 }
 
 export function TerminalProvider({ children }: { children: ReactNode }) {
+  const { api } = useDesktop();
   const [terminals, setTerminals] = useState<TerminalMap>({});
   const [activeTerminalId, setActiveTerminalId] = useState<string | null>(null);
   const terminalsRef = useRef<TerminalMap>({});
@@ -292,7 +293,7 @@ export function TerminalProvider({ children }: { children: ReactNode }) {
       }
       return terminalId;
     },
-    [addStartingTerminal, setTerminalStatus, updateTerminal]
+    [api, addStartingTerminal, setTerminalStatus, updateTerminal]
   );
 
   const stopTerminal = useCallback(
@@ -312,7 +313,7 @@ export function TerminalProvider({ children }: { children: ReactNode }) {
         }
       }
     },
-    [setTerminalStatus]
+    [api, setTerminalStatus]
   );
 
   const removeTerminalUi = useCallback(
@@ -346,7 +347,7 @@ export function TerminalProvider({ children }: { children: ReactNode }) {
       }
       removeTerminalUi(sessionKey, terminalId);
     },
-    [removeTerminalUi]
+    [api, removeTerminalUi]
   );
 
   const restartTerminal = useCallback(
@@ -370,18 +371,18 @@ export function TerminalProvider({ children }: { children: ReactNode }) {
         { platform: terminal.platform, sessionTitle: terminal.sessionTitle }
       );
     },
-    [removeTerminalUi, startTerminal]
+    [api, removeTerminalUi, startTerminal]
   );
 
   const writeTerminal = useCallback(async (terminalId: string, data: string, binary = false) => {
     await api.writeEmbeddedTerminal(terminalId, data, binary);
-  }, []);
+  }, [api]);
 
   const resizeTerminal = useCallback(
     async (terminalId: string, cols: number, rows: number) => {
       await api.resizeEmbeddedTerminal(terminalId, cols, rows);
     },
-    []
+    [api]
   );
 
   const subscribeToOutput = useCallback((terminalId: string, handler: OutputHandler) => {

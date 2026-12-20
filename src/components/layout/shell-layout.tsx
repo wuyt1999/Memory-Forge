@@ -1,3 +1,4 @@
+import { PersonalWelcome } from "@/features/sources/personal";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -34,12 +35,13 @@ import {
   Zap,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Outlet, useLocation, useNavigate } from "react-router";
+import { Link, Outlet, useLocation, useNavigate } from "react-router";
 import { ConfirmDialog, useConfirmDialog } from "@/components/ui/confirm-dialog";
 import { FloatingMenu } from "@/components/ui/floating-menu";
-import { api } from "@/features/desktop/api";
 import { isDirtyEdit, useDesktop } from "@/features/desktop/provider";
-import { hasBackupWrite } from "@/features/desktop/write-safety";
+import { isLab } from "@/features/sources/model";
+import { SourceSelector } from "@/features/sources/source-selector";
+import { hasBackupWrite, readOnlyCodex } from "@/features/desktop/write-safety";
 import type {
   OpenSessionTab,
   Session,
@@ -118,6 +120,8 @@ function formatPtyTabTitle(title: string): string {
 
 export default function ShellLayout() {
   const {
+    api,
+    source,
     snapshot,
     resolvedTheme,
     toggleTheme,
@@ -305,7 +309,7 @@ export default function ShellLayout() {
 
   // Preload dashboard summary once snapshot is ready
   useEffect(() => {
-    if (!snapshot || state.dashboard) return;
+    if (!snapshot || state.dashboard || isLab(api.source.id)) return;
     let cancelled = false;
     api
       .getDashboard()
@@ -316,16 +320,23 @@ export default function ShellLayout() {
     return () => {
       cancelled = true;
     };
-  }, [dispatch, snapshot, state.dashboard]);
+  }, [api, dispatch, snapshot, state.dashboard]);
 
+  const writeBadge = hasBackupWrite(snapshot, state.sessionDetail?.platform)
+    ? t("hud.safeWriteBadge")
+    : t("hud.editLogOnlyBadge");
+  const isolated = snapshot ? Boolean(snapshot.isolated) : undefined;
   useEffect(() => {
+    if (isolated !== false) {
+      return;
+    }
     api
       .checkUpdate()
       .then((info) => {
         if (info.hasUpdate) setHasUpdate(true);
       })
       .catch(() => {});
-  }, []);
+  }, [api, isolated]);
 
   // Global WebView default context-menu shield + instant pointerdown capture dismissal
   useEffect(() => {
@@ -418,7 +429,7 @@ export default function ShellLayout() {
             });
           }
         }
-      } else if ((event.ctrlKey || event.metaKey) && event.key === "`") {
+      } else if (!isolated && (event.ctrlKey || event.metaKey) && event.key === "`") {
         event.preventDefault();
         dispatch({ type: "setPtyBayOpen", payload: !state.ptyBayOpen });
       } else if ((event.ctrlKey || event.metaKey) && key === "b") {
@@ -456,6 +467,7 @@ export default function ShellLayout() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     dispatch,
+    isolated,
     isWorkbench,
     navigate,
     state.commandPaletteOpen,
@@ -673,15 +685,22 @@ export default function ShellLayout() {
     }
 
     const q = cmdQuery.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter(
+    const available = isolated ? list.filter((item) =>
+      item.id !== "act-new-pty" && (!isLab(source.id) || item.id !== "nav-radar")
+    ) : list;
+    if (!q) {
+      return available;
+    }
+    return available.filter(
       (item) =>
         item.label.toLowerCase().includes(q) ||
         item.hint.toLowerCase().includes(q)
     );
   }, [
     cmdQuery,
+    source.id,
     dispatch,
+    isolated,
     navigate,
     resolvedTheme,
     startTerminal,
@@ -694,6 +713,7 @@ export default function ShellLayout() {
 
   return (
     <div className="grid h-screen w-screen grid-rows-[38px_minmax(0,1fr)] overflow-hidden bg-[var(--bg-void)] text-[var(--text-hi)]">
+      <PersonalWelcome />
       {/* Global Toast Notice / Error */}
       {notice && (
         <div className="hud-mono fixed right-6 bottom-9 z-50 flex items-center gap-2 rounded-[5px] border border-[var(--emerald-line)] bg-[var(--bg-panel)] px-3 py-1.5 text-xs text-[var(--emerald-fg)] shadow-2xl">
@@ -744,6 +764,9 @@ export default function ShellLayout() {
           >
             <PanelLeft className="size-[15px]" />
           </button>
+
+          <SourceSelector />
+          <BuildBadge />
 
           {state.selectedSessionKey && isWorkbench && (
             <button
@@ -910,6 +933,9 @@ export default function ShellLayout() {
                           });
                         }}
                         onDoubleClick={() => {
+                          if (source.canManageMetadata === false) {
+                            return;
+                          }
                           setRenamingTabDraft(displayTabTitle);
                           setRenamingTabKey(compKey);
                         }}
@@ -1034,6 +1060,7 @@ export default function ShellLayout() {
             {/* Overview & Prompt Library Ghost Buttons */}
             <button
               type="button"
+              disabled={isLab(source.id)}
               onClick={() => navigate(isRadar ? "/" : "/radar")}
               className={cn(
                 "inline-flex h-7 items-center gap-1 rounded-[5px] px-2 text-xs transition-colors",
@@ -1079,7 +1106,7 @@ export default function ShellLayout() {
             </button>
 
             {/* Audit Drawer Ghost Icon */}
-            {state.selectedSessionKey && isWorkbench && (
+            {!isLab(source.id) && state.selectedSessionKey && isWorkbench && (
               <button
                 type="button"
                 onClick={() =>
@@ -1107,6 +1134,7 @@ export default function ShellLayout() {
 
             {/* Terminal Toggle Ghost Icon */}
             <button
+              disabled={isolated}
               type="button"
               onClick={() =>
                 dispatch({ type: "setPtyBayOpen", payload: !state.ptyBayOpen })
@@ -1322,9 +1350,8 @@ export default function ShellLayout() {
                 <span className="inline-flex items-center gap-1.5 text-[var(--emerald-fg)]">
                   <span className="size-1.5 rounded-full bg-[var(--emerald)]" />
                   <span>
-                    {hasBackupWrite(snapshot, state.sessionDetail.platform)
-                      ? t("hud.safeWriteBadge")
-                      : t("hud.editLogOnlyBadge")}
+                    {source.canEdit && !readOnlyCodex(state.sessionDetail?.platform, state.sessionDetail?.sessionKey)
+                      ? writeBadge : t("sources.readOnly")}
                   </span>
                 </span>
               )}
@@ -1397,6 +1424,7 @@ export default function ShellLayout() {
                 )}
 
                 <button
+                  disabled={isolated}
                   type="button"
                   onClick={() =>
                     dispatch({ type: "setPtyBayOpen", payload: true })
@@ -1802,6 +1830,7 @@ export default function ShellLayout() {
           </button>
 
           <button
+            disabled={!source.localTools}
             type="button"
             onClick={async () => {
               const target = tabCtxMenu.tab;
@@ -1873,7 +1902,7 @@ export default function ShellLayout() {
 
           <div className="my-1 border-t border-[var(--line-hair)]" />
 
-          <button
+          {source.canManageMetadata !== false && <button
             type="button"
             onClick={() => {
               const target = tabCtxMenu.tab;
@@ -1890,7 +1919,7 @@ export default function ShellLayout() {
             <span className="text-[11px] text-[var(--text-low)]">
               {t("hud.tabDoubleClickHint")}
             </span>
-          </button>
+          </button>}
 
           <button
             type="button"
@@ -2157,5 +2186,32 @@ export default function ShellLayout() {
       />
       <ConfirmDialog {...dialogProps} />
     </div>
+  );
+}
+
+function BuildBadge() {
+  const { snapshot, t, remote } = useDesktop();
+  if (snapshot?.personal) {
+    return (
+      <Link className="hud-btn text-[var(--cyan-fg)]" to="/settings#local-access">
+        {t("settings")} · {snapshot.personal.available ? "Codex" : "SSH"}
+      </Link>
+    );
+  }
+  if (!snapshot?.isolated) {
+    return null;
+  }
+  return (
+    <span
+      className={cn(
+        "hud-mono mx-1 shrink-0 rounded border px-2 py-1 font-bold text-xs",
+        snapshot?.sshLab
+          ? "border-[var(--cyan-line)] bg-[var(--cyan-dim)] text-[var(--cyan-fg)]"
+          : "border-[var(--forge-line)] bg-[var(--forge-dim)] text-[var(--forge-fg)] max-lg:hidden"
+      )}
+      title={t(snapshot.sshLab ? remote.description : "hud.labDescription")}
+    >
+      {t(snapshot.sshLab ? remote.badge : "hud.labMode")}
+    </span>
   );
 }

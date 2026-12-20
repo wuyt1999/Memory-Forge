@@ -14,10 +14,10 @@ import {
 import { useState } from "react";
 import { Link } from "react-router";
 import { AppLogo } from "@/components/logo";
-import { api } from "@/features/desktop/api";
 import { useDesktop } from "@/features/desktop/provider";
 import type { UpdateInfo } from "@/features/desktop/types";
 import { cn } from "@/lib/utils";
+import { bundle } from "../../../src-tauri/tauri.personal.conf.json";
 
 function openUrl(url: string) {
   open(url).catch(() => {
@@ -26,7 +26,7 @@ function openUrl(url: string) {
 }
 
 export default function AboutPage() {
-  const { t, snapshot } = useDesktop();
+  const { api, t, snapshot } = useDesktop();
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [checking, setChecking] = useState(false);
   const [checkError, setCheckError] = useState<string | null>(null);
@@ -56,19 +56,24 @@ export default function AboutPage() {
 
         {/* Identity Card */}
         <section className="reticle hud-panel flex flex-wrap items-center justify-between gap-4 p-5">
-          <div className="flex items-center gap-4">
-            <div className="grid size-14 place-items-center overflow-hidden rounded-[6px] border border-[var(--forge-line)] bg-[var(--forge-dim)]">
+          <div className="flex min-w-0 items-center gap-4">
+            <div className="grid size-14 shrink-0 place-items-center overflow-hidden rounded-[6px] border border-[var(--forge-line)] bg-[var(--forge-dim)]">
               <AppLogo className="size-12" />
             </div>
             <div>
               <span className="hud-mono text-[10px] font-bold tracking-[0.14em] text-[var(--forge-fg)] uppercase">
                 {t("appNameEn")}
               </span>
-              <h1 className="mt-0.5 text-xl font-bold text-[var(--text-hi)]">
-                {t("appName")} · v{snapshot?.version ?? ""}
-              </h1>
+              <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                <h1 className="text-xl font-bold text-[var(--text-hi)]">
+                  {t("appName")} · v{snapshot?.version ?? ""}
+                </h1>
+                <span className="rounded border border-[var(--cyan-line)] bg-[var(--cyan-dim)] px-2 py-0.5 font-medium text-[11px] text-[var(--cyan-fg)]">
+                  {t("aboutEdition")}
+                </span>
+              </div>
               <p className="mt-1 text-xs text-[var(--text-mid)]">
-                {t("aboutDesc")}
+                {t("aboutDesc", { maintainer: bundle.publisher })}
               </p>
             </div>
           </div>
@@ -76,11 +81,11 @@ export default function AboutPage() {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => openUrl("https://github.com/voidcraft-dev")}
+              onClick={() => openUrl("https://github.com/voidcraft-dev/memory-forge-rs")}
               className="hud-btn"
             >
               <ExternalLink className="size-3" />
-              <span>GitHub</span>
+              <span>{t("aboutUpstream")}</span>
             </button>
             <button
               type="button"
@@ -92,7 +97,7 @@ export default function AboutPage() {
             </button>
             <button
               type="button"
-              disabled={checking}
+              disabled={checking || snapshot?.isolated}
               onClick={() => void handleCheckUpdate()}
               className="hud-btn hud-btn-forge"
             >

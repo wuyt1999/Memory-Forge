@@ -11,11 +11,11 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Textarea } from '@/components/ui/textarea'
-import { api, describeSaveError } from '@/features/desktop/api'
+import { describeSaveError } from '@/features/desktop/api'
 import { useDesktop } from '@/features/desktop/provider'
 
 export function EditMessageDialog() {
-  const { t, state, dispatch } = useDesktop()
+  const { api, t, state, dispatch } = useDesktop()
   const currentPlatform = state.currentPlatform
   const editingBlock = state.editingBlock
   const selectedSessionKey = state.selectedSessionKey

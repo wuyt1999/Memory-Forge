@@ -1,3 +1,4 @@
+import { permits, type SessionSource } from "@/features/sources/model";
 import { invoke } from "@tauri-apps/api/core";
 import type {
   BatchEraseResult,
@@ -27,6 +28,8 @@ const defaultSettings = {
   closeToTrayOnClose: true,
   launchOnStartup: false,
   reduceMotion: false,
+  foldCodexReplies: true,
+  hideUntitledRemote: true,
   claudeHome: null,
   codexHome: null,
   codexProjectRoot: null,
@@ -345,25 +348,48 @@ export function describeSaveError(fallback: string, error: unknown): string {
   return detail ? `${fallback}: ${detail}` : fallback;
 }
 
-export const api = {
+// One immutable client per workspace. Async continuations keep their original source.
+export class DesktopApi {
+  readonly source: SessionSource;
+
+  constructor(source: SessionSource) {
+    this.source = source;
+  }
+
+  private request<T>(command: string, args: Record<string, unknown> = {}) {
+    if (!permits(this.source, command)) {
+      return Promise.reject<T>(new Error("Command unavailable on this source"));
+    }
+    return invoke<T>(command, { ...args, sourceId: this.source.id });
+  }
+
   // Dashboard
   async getDashboard(): Promise<DashboardSummary> {
     if (isTauriRuntime()) {
-      return invoke<DashboardSummary>("dashboard_summary");
+      return this.request<DashboardSummary>("dashboard_summary");
     }
     return fetchJSON<DashboardSummary>(`${API_BASE}/dashboard/summary`);
-  },
+  }
 
   // Sessions
   async getSessions(platform: string, q: string = "", limit?: number, offset?: number, showArchived?: boolean): Promise<SessionListResult> {
     if (isTauriRuntime()) {
-      return invoke<SessionListResult>("session_list", {
+      const page = await this.request<SessionListResult>("session_list", {
         platform,
         query: q || null,
         limit: limit ?? null,
         offset: offset ?? null,
         showArchived: showArchived ?? false,
       });
+      if (platform === "codex" && page.codexMetadata) {
+        const metadata = page.codexMetadata;
+        const attach = (row: Session) => {
+          row.codexMetadata = metadata[row.sessionKey];
+          row.agentGroup?.children?.forEach(attach);
+        };
+        page.items.forEach(attach);
+      }
+      return page;
     }
     const params = q ? `?q=${encodeURIComponent(q)}` : "";
     const items = await fetchJSON<Session[]>(`${API_BASE}/platforms/${platform}/sessions${params}`);
@@ -372,48 +398,58 @@ export const api = {
       items,
       searchIndex: { supported: false, running: false, indexed: 0, total: 0 },
     };
-  },
+  }
 
-  async getSessionDetail(platform: string, sessionKey: string): Promise<SessionDetail> {
+  async getSessionDetail(platform: string, sessionKey: string, interactive = false): Promise<SessionDetail> {
     if (isTauriRuntime()) {
-      return invoke<SessionDetail>("session_detail", { platform, sessionKey });
+      const detail = await this.request<SessionDetail>("session_detail", { platform, sessionKey, interactive });
+      if (detail.platform !== platform || detail.sessionKey !== sessionKey) {
+        throw new Error("Unexpected session identity");
+      }
+      if (!this.source.localTools) {
+        detail.commands = {};
+      }
+      if (!this.source.canEdit) {
+        detail.blocks = detail.blocks.map((block) => ({ ...block, editable: false }));
+      }
+      return detail;
     }
     const encodedKey = encodeURIComponent(sessionKey);
     const data = await fetchJSON<{ detail: SessionDetail }>(
       `${API_BASE}/platforms/${platform}/session-detail/${encodedKey}`
     );
     return data.detail ?? data;
-  },
+  }
 
   async getExecutionOutput(platform: string, sessionKey: string, editTarget: string): Promise<string> {
     if (isTauriRuntime()) {
-      return invoke<string>("session_execution_output", { platform, sessionKey, editTarget });
+      return this.request<string>("session_execution_output", { platform, sessionKey, editTarget });
     }
     throw new Error("Execution output loading is not supported in web preview");
-  },
+  }
 
   async getExecutionOutputs(platform: string, sessionKey: string, editTargets: string[]): Promise<Record<string, string>> {
     if (isTauriRuntime()) {
-      return invoke<Record<string, string>>("session_execution_outputs", { platform, sessionKey, editTargets });
+      return this.request<Record<string, string>>("session_execution_outputs", { platform, sessionKey, editTargets });
     }
     throw new Error("Execution output loading is not supported in web preview");
-  },
+  }
 
   async launchSessionTerminal(command: string, cwd?: string | null): Promise<boolean> {
     if (isTauriRuntime()) {
-      return invoke<boolean>("launch_session_terminal", { command, cwd: cwd ?? null });
+      return this.request<boolean>("launch_session_terminal", { command, cwd: cwd ?? null });
     }
     throw new Error("Terminal launch is not supported in web preview");
-  },
+  }
 
   async startEmbeddedTerminal(
     request: StartEmbeddedTerminalRequest
   ): Promise<EmbeddedTerminalStarted> {
     if (isTauriRuntime()) {
-      return invoke<EmbeddedTerminalStarted>("start_embedded_terminal", { request });
+      return this.request<EmbeddedTerminalStarted>("start_embedded_terminal", { request });
     }
     throw new Error("Embedded terminals are only available in the desktop app");
-  },
+  }
 
   async writeEmbeddedTerminal(
     terminalId: string,
@@ -421,10 +457,10 @@ export const api = {
     binary = false
   ): Promise<void> {
     if (isTauriRuntime()) {
-      return invoke<void>("write_embedded_terminal", { terminalId, data, binary });
+      return this.request<void>("write_embedded_terminal", { terminalId, data, binary });
     }
     throw new Error("Embedded terminals are only available in the desktop app");
-  },
+  }
 
   async resizeEmbeddedTerminal(
     terminalId: string,
@@ -432,42 +468,42 @@ export const api = {
     rows: number
   ): Promise<void> {
     if (isTauriRuntime()) {
-      return invoke<void>("resize_embedded_terminal", { terminalId, cols, rows });
+      return this.request<void>("resize_embedded_terminal", { terminalId, cols, rows });
     }
     throw new Error("Embedded terminals are only available in the desktop app");
-  },
+  }
 
   async stopEmbeddedTerminal(terminalId: string, force: boolean): Promise<void> {
     if (isTauriRuntime()) {
-      return invoke<void>("stop_embedded_terminal", { terminalId, force });
+      return this.request<void>("stop_embedded_terminal", { terminalId, force });
     }
     throw new Error("Embedded terminals are only available in the desktop app");
-  },
+  }
 
   async listEditorTargets(): Promise<EditorTarget[]> {
     if (isTauriRuntime()) {
-      return invoke<EditorTarget[]>("list_editor_targets");
+      return this.request<EditorTarget[]>("list_editor_targets");
     }
     return [];
-  },
+  }
 
   async openPathInEditor(editorId: string, path: string): Promise<boolean> {
     if (isTauriRuntime()) {
-      return invoke<boolean>("open_path_in_editor", { editorId, path });
+      return this.request<boolean>("open_path_in_editor", { editorId, path });
     }
     throw new Error("Opening editors is not supported in web preview");
-  },
+  }
 
   async setAlias(platform: string, sessionKey: string, title: string) {
     if (isTauriRuntime()) {
-      return invoke("session_set_alias", { platform, sessionKey, title });
+      return this.request("session_set_alias", { platform, sessionKey, title });
     }
     const encodedKey = encodeURIComponent(sessionKey);
     return fetchJSON(`${API_BASE}/platforms/${platform}/sessions/${encodedKey}/alias`, {
       method: "POST",
       body: JSON.stringify({ title }),
     });
-  },
+  }
 
   async editMessage(
     platform: string,
@@ -477,7 +513,7 @@ export const api = {
     expectedContent?: string
   ) {
     if (isTauriRuntime()) {
-      return invoke("session_edit_message", {
+      return this.request("session_edit_message", {
         platform,
         messageId,
         content,
@@ -489,14 +525,14 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ content, sessionKey }),
     });
-  },
+  }
 
   async eraseToolCall(platform: string, toolCallId: string, sessionKey: string) {
     if (isTauriRuntime()) {
-      return invoke("session_erase_tool_call", { platform, toolCallId, sessionKey });
+      return this.request("session_erase_tool_call", { platform, toolCallId, sessionKey });
     }
     throw new Error("Tool call erasure is only available in the desktop app");
-  },
+  }
 
   async eraseMessages(
     platform: string,
@@ -504,39 +540,39 @@ export const api = {
     targets: EraseTarget[]
   ): Promise<BatchEraseResult> {
     if (isTauriRuntime()) {
-      return invoke("session_erase_messages", { platform, sessionKey, targets });
+      return this.request("session_erase_messages", { platform, sessionKey, targets });
     }
     throw new Error("Batch erase is only available in the desktop app");
-  },
+  }
 
   async getEditLog(platform: string, sessionKey: string): Promise<EditLogEntry[]> {
     if (isTauriRuntime()) {
-      return invoke<EditLogEntry[]>("session_edit_log", { platform, sessionKey });
+      return this.request<EditLogEntry[]>("session_edit_log", { platform, sessionKey });
     }
     const encodedKey = encodeURIComponent(sessionKey);
     return fetchJSON<EditLogEntry[]>(`${API_BASE}/platforms/${platform}/sessions/${encodedKey}/edit-log`);
-  },
+  }
 
   async restoreMessage(platform: string, editLogId: number, sessionKey: string) {
     if (isTauriRuntime()) {
-      return invoke("session_restore_message", { platform, editLogId, sessionKey });
+      return this.request("session_restore_message", { platform, editLogId, sessionKey });
     }
     throw new Error("Restore not supported in web preview");
-  },
+  }
 
   async deleteEditLog(platform: string, editLogId: number, sessionKey: string): Promise<boolean> {
     if (isTauriRuntime()) {
-      return invoke<boolean>("session_delete_edit_log", { platform, editLogId, sessionKey });
+      return this.request<boolean>("session_delete_edit_log", { platform, editLogId, sessionKey });
     }
     throw new Error("Edit log deletion is not supported in web preview");
-  },
+  }
 
   async clearEditLogs(platform: string, sessionKey: string): Promise<number> {
     if (isTauriRuntime()) {
-      return invoke<number>("session_clear_edit_logs", { platform, sessionKey });
+      return this.request<number>("session_clear_edit_logs", { platform, sessionKey });
     }
     throw new Error("Edit log deletion is not supported in web preview");
-  },
+  }
 
   /** Resolves to `null` when the user cancels the save dialog. */
   async exportRawJsonl(
@@ -545,55 +581,55 @@ export const api = {
     defaultName: string
   ): Promise<RawJsonlExportResult | null> {
     if (isTauriRuntime()) {
-      return invoke<RawJsonlExportResult | null>("session_export_raw_jsonl", {
+      return this.request<RawJsonlExportResult | null>("session_export_raw_jsonl", {
         platform,
         sessionKey,
         defaultName,
       });
     }
     throw new Error("Raw JSONL export is only available in the desktop app");
-  },
+  }
 
   /** Resolves to `false` when the user cancels the save dialog. */
   async exportMarkdown(defaultName: string, content: string): Promise<boolean> {
-    return invoke<boolean>("session_export_markdown", { defaultName, content });
-  },
+    return this.request<boolean>("session_export_markdown", { defaultName, content });
+  }
 
   async probeJsonlImport(platform: string, inputPath: string): Promise<RawJsonlImportPreview> {
     if (isTauriRuntime()) {
-      return invoke<RawJsonlImportPreview>("session_probe_jsonl_import", { platform, inputPath });
+      return this.request<RawJsonlImportPreview>("session_probe_jsonl_import", { platform, inputPath });
     }
     throw new Error("Raw JSONL import is only available in the desktop app");
-  },
+  }
 
   async importRawJsonl(platform: string, inputPath: string): Promise<RawJsonlImportResult> {
     if (isTauriRuntime()) {
-      return invoke<RawJsonlImportResult>("session_import_raw_jsonl", {
+      return this.request<RawJsonlImportResult>("session_import_raw_jsonl", {
         platform,
         inputPath,
         conflictPolicy: "rename",
       });
     }
     throw new Error("Raw JSONL import is only available in the desktop app");
-  },
+  }
 
   async toggleFlag(platform: string, sessionKey: string, flag: string): Promise<boolean> {
     if (isTauriRuntime()) {
-      return invoke<boolean>("session_toggle_flag", { platform, sessionKey, flag });
+      return this.request<boolean>("session_toggle_flag", { platform, sessionKey, flag });
     }
     return false;
-  },
+  }
 
   async batchSetFlag(platform: string, sessionKeys: string[], flag: string, set: boolean): Promise<number> {
     if (isTauriRuntime()) {
-      return invoke<number>("session_batch_set_flag", { platform, sessionKeys, flag, set });
+      return this.request<number>("session_batch_set_flag", { platform, sessionKeys, flag, set });
     }
     return 0;
-  },
+  }
 
   async checkUpdate(): Promise<UpdateInfo> {
     if (isTauriRuntime()) {
-      return invoke<UpdateInfo>("check_update");
+      return this.request<UpdateInfo>("check_update");
     }
     return {
       hasUpdate: false,
@@ -603,5 +639,5 @@ export const api = {
       releaseNotes: "",
       publishedAt: "",
     };
-  },
-};
+  }
+}

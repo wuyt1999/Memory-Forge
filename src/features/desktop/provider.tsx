@@ -1,6 +1,7 @@
 import {
   createContext,
   type ReactNode,
+  useCallback,
   useContext,
   useEffect,
   useMemo,
@@ -8,7 +9,10 @@ import {
   useRef,
   useState,
 } from "react";
-import { loadDesktopSnapshot, updateDesktopSettings } from "@/features/desktop/api";
+import { useRemoteLab } from "@/features/sources/remote-lab";
+import { useServerProfiles } from "@/features/sources/use-server-profiles";
+import { canBrowse, isLab, LOCAL_SOURCE, sourceCapabilities, type SessionSource } from "@/features/sources/model";
+import { DesktopApi, loadDesktopSnapshot, updateDesktopSettings } from "@/features/desktop/api";
 import { getThemeSpec, resolveHudTheme } from "@/features/desktop/catalog";
 import { type MessageKey, translate } from "@/features/desktop/i18n";
 import type {
@@ -254,7 +258,6 @@ function appReducer(state: AppState, action: AppAction): AppState {
           [...state.openSessionTabs, { platform, sessionKey, title: fallbackTitle }],
           new Set([key, ...Object.keys(switched.editDrafts)])
         );
-        saveTabsToStorage(nextTabs);
       }
       return {
         ...state,
@@ -267,18 +270,31 @@ function appReducer(state: AppState, action: AppAction): AppState {
     case "setSessionDetail": {
       const detail = action.payload;
       if (!detail) return { ...state, sessionDetail: null };
-      if (detail.sessionKey !== state.selectedSessionKey) return state;
+      if (detail.sessionKey !== state.selectedSessionKey ||
+          detail.platform !== state.selectedSessionPlatform) {
+        return state;
+      }
+      // A save may have completed while this source was inactive. Retire
+      // the draft only when a fresh detail confirms its exact target and text.
+      const draft = state.editingBlock;
+      const savedWhileAway = !state.sessionDetail && isDirtyEdit(draft) &&
+        draft.platform === detail.platform && draft.sessionKey === detail.sessionKey &&
+        detail.blocks.some((block) =>
+          (block.editTarget || block.id) === draft.id && block.content === draft.content
+        );
+      const editingBlock = savedWhileAway ? null : draft;
       const bestTitle = detail.aliasTitle || detail.title || detail.sessionId;
       const idx = state.openSessionTabs.findIndex(
         (t) =>
           t.platform === detail.platform && t.sessionKey === detail.sessionKey
       );
-      if (idx < 0) return { ...state, sessionDetail: detail };
+      if (idx < 0) {
+        return { ...state, editingBlock, sessionDetail: detail };
+      }
       const nextTabs = state.openSessionTabs.map((t, i) =>
         i === idx ? { ...t, title: bestTitle, cwd: detail.cwd } : t
       );
-      saveTabsToStorage(nextTabs);
-      return { ...state, sessionDetail: detail, openSessionTabs: nextTabs };
+      return { ...state, editingBlock, sessionDetail: detail, openSessionTabs: nextTabs };
     }
     case "setDashboard":
       return { ...state, dashboard: action.payload };
@@ -305,6 +321,23 @@ function appReducer(state: AppState, action: AppAction): AppState {
       return { ...state, editLog: action.payload };
     case "setShowEditLog":
       return { ...state, showEditLog: action.payload };
+    case "finishCodexWrite": {
+      const check = state.sessionStatus?.check;
+      if (!check || check.id !== action.id || check.key !== state.selectedSessionKey ||
+          state.selectedSessionPlatform !== "codex") {
+        return state;
+      }
+      const next = action.detail
+        ? appReducer(state, { type: "setSessionDetail", payload: action.detail })
+        : state;
+      return {
+        ...next,
+        sessionStatus: action.status,
+        editLog: action.logs ?? (action.status.check ? [] : next.editLog),
+        editingBlock: action.clearDraft && next.editingBlock?.id === action.clearDraft
+          ? null : next.editingBlock,
+      };
+    }
     case "setSessionStatus":
       return { ...state, sessionStatus: action.payload };
     case "setMobileSidebarOpen":
@@ -368,7 +401,6 @@ function appReducer(state: AppState, action: AppAction): AppState {
               sessionTabKey(action.payload.platform, action.payload.sessionKey)
             )
           );
-      saveTabsToStorage(nextTabs);
       return { ...state, openSessionTabs: nextTabs };
     }
     case "togglePinSessionTab": {
@@ -380,7 +412,6 @@ function appReducer(state: AppState, action: AppAction): AppState {
             : t
         )
       );
-      saveTabsToStorage(nextTabs);
       return { ...state, openSessionTabs: nextTabs };
     }
     case "closeSessionTab": {
@@ -396,7 +427,6 @@ function appReducer(state: AppState, action: AppAction): AppState {
             t.sessionKey === action.payload.sessionKey
           )
       );
-      saveTabsToStorage(nextTabs);
       const wasActive =
         state.selectedSessionPlatform === action.payload.platform &&
         state.selectedSessionKey === action.payload.sessionKey;
@@ -410,6 +440,7 @@ function appReducer(state: AppState, action: AppAction): AppState {
           fallback?.sessionKey ?? null
         ),
         openSessionTabs: nextTabs,
+        sessionStatus: null,
         sessionDetail: fallback ? state.sessionDetail : null,
       };
     }
@@ -420,7 +451,6 @@ function appReducer(state: AppState, action: AppAction): AppState {
           (t.platform === action.payload.platform &&
             t.sessionKey === action.payload.sessionKey)
       );
-      saveTabsToStorage(nextTabs);
       return {
         ...state,
         ...switchSelection(
@@ -441,7 +471,6 @@ function appReducer(state: AppState, action: AppAction): AppState {
       const nextTabs = state.openSessionTabs.filter(
         (t, idx) => idx <= pivot || t.pinned
       );
-      saveTabsToStorage(nextTabs);
       const activeStillOpen = nextTabs.some(
         (t) =>
           t.platform === state.selectedSessionPlatform &&
@@ -464,7 +493,95 @@ function appReducer(state: AppState, action: AppAction): AppState {
   }
 }
 
+// Everything inside one reducer (including tabs, drafts, filters and selections)
+// belongs to exactly one source. Never keep message snapshots in inactive workspaces.
+interface Workspaces {
+  active: string;
+  generation: number;
+  state: AppState;
+  saved: Map<string, AppState>;
+}
+
+type WorkspaceAction =
+  | { resetLocal: true }
+  | { revokeLab: true }
+  | { available: Set<string> }
+  | { switchTo: string }
+  | { generation: number; action: AppAction };
+
+function revokeWorkspaces(current: Workspaces, invalid: (id: string) => boolean): Workspaces {
+  const next = invalid(current.active)
+    ? workspaceReducer(current, { switchTo: LOCAL_SOURCE.id })
+    : current;
+  const saved = new Map(next.saved);
+  for (const id of saved.keys()) {
+    if (invalid(id)) {
+      saved.delete(id);
+    }
+  }
+  return { ...next, saved };
+}
+
+function workspaceReducer(current: Workspaces, event: WorkspaceAction): Workspaces {
+  if ("resetLocal" in event) {
+    const saved = new Map(current.saved);
+    saved.delete(LOCAL_SOURCE.id);
+    if (current.active !== LOCAL_SOURCE.id) {
+      return { ...current, saved };
+    }
+    return {
+      ...current,
+      generation: current.generation + 1,
+      saved,
+      state: { ...initialAppState, openSessionTabs: [], selectedSessionKey: null, selectedSessionPlatform: null },
+    };
+  }
+  if ("revokeLab" in event) {
+    return revokeWorkspaces(current, isLab);
+  }
+  if ("available" in event) {
+    return revokeWorkspaces(current, (id) => id.startsWith("ssh-") && !event.available.has(id));
+  }
+  if ("switchTo" in event) {
+    if (event.switchTo === current.active) {
+      return current;
+    }
+    const saved = new Map(current.saved);
+    saved.set(current.active, {
+      ...current.state,
+      commandPaletteOpen: false,
+      dashboard: null,
+      editLog: [],
+      sessions: [],
+      sessionDetail: null,
+      sessionStatus: null,
+      showEditLog: false,
+      railHoverPeek: false,
+    });
+    const state = saved.get(event.switchTo) ?? {
+      ...initialAppState,
+      openSessionTabs: [],
+      selectedSessionKey: null,
+      selectedSessionPlatform: null,
+    };
+    saved.delete(event.switchTo);
+    return { active: event.switchTo, generation: current.generation + 1, saved, state };
+  }
+  // Also reject A's first response after A -> B -> A.
+  if (current.generation !== event.generation) {
+    return current;
+  }
+  const state = appReducer(current.state, event.action);
+  return state === current.state ? current : { ...current, state };
+}
+
 type DesktopContextValue = {
+  remote: ReturnType<typeof useRemoteLab>;
+  servers: ReturnType<typeof useServerProfiles>;
+  localDrafts: boolean;
+  api: DesktopApi;
+  source: SessionSource;
+  selectSource: (id: string) => void;
   snapshot: DesktopSnapshot | null;
   resolvedTheme: "chrono" | "braun";
   loading: boolean;
@@ -501,9 +618,68 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [state, dispatch] = useReducer(appReducer, initialAppState);
+  const [workspace, send] = useReducer(workspaceReducer, {
+    active: LOCAL_SOURCE.id,
+    generation: 0,
+    state: initialAppState,
+    saved: new Map<string, AppState>(),
+  });
+  const { active, state, generation } = workspace;
+  const local = active === LOCAL_SOURCE.id ? state : workspace.saved.get(LOCAL_SOURCE.id);
+  const localDrafts = Boolean(local && (isDirtyEdit(local.editingBlock) || Object.values(local.editDrafts).some(isDirtyEdit)));
+  const revokeLab = useCallback(() => send({ revokeLab: true }), []);
+  const browseLive = useCallback((id: string) => send({ switchTo: id }), []);
+  const { live, simulations } = sourceCapabilities(snapshot);
+  const remote = useRemoteLab(live, simulations, revokeLab, browseLive);
+  const source = useMemo(() => {
+    if (remote.target.id === active) {
+      return remote.target;
+    }
+    const selected = snapshot?.sources?.find((item) => item.id === active);
+    if (selected) {
+      return selected;
+    }
+    // A removed source must never silently become local.
+    if (active !== LOCAL_SOURCE.id) {
+      throw new Error("Unknown session source");
+    }
+    return snapshot?.isolated ? { ...LOCAL_SOURCE, localTools: false } : LOCAL_SOURCE;
+  }, [active, remote.target, snapshot?.isolated, snapshot?.sources]);
+  const api = useMemo(() => new DesktopApi(source), [source]);
+  const dispatch = useCallback((action: AppAction) => {
+    send({ generation, action });
+  }, [generation]);
+  const selectSource = useCallback((id: string) => {
+    if (isLab(id)
+      ? id === remote.connection.target.id && live && remote.connection.snapshot().phase === "ready"
+      : snapshot?.sources?.some((item) => item.id === id && canBrowse(item))) {
+      // Inline editors debounce changes. Flush via their blur handler before
+      // taking the workspace snapshot, including keyboard/programmatic switches.
+      if (document.activeElement instanceof HTMLTextAreaElement) {
+        document.activeElement.blur();
+      }
+      const current = remote.connection;
+      if (
+        current.target.id.startsWith("ssh-live-") &&
+        current.target.id !== id &&
+        current.snapshot().phase === "ready"
+      ) {
+        void current.disconnect();
+      }
+      send({ switchTo: id });
+    }
+  }, [snapshot?.sources, live, remote.connection]);
 
   useEffect(() => {
+    if (active === LOCAL_SOURCE.id) {
+      saveTabsToStorage(state.openSessionTabs);
+    }
+  }, [active, state.openSessionTabs]);
+
+  useEffect(() => {
+    if (active !== LOCAL_SOURCE.id) {
+      return;
+    }
     try {
       if (state.selectedSessionPlatform && state.selectedSessionKey) {
         localStorage.setItem(
@@ -514,7 +690,7 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
         localStorage.removeItem(ACTIVE_TAB_STORAGE_KEY);
       }
     } catch {}
-  }, [state.selectedSessionPlatform, state.selectedSessionKey]);
+  }, [active, state.selectedSessionPlatform, state.selectedSessionKey]);
   const noticeTimerRef = useRef<number | null>(null);
 
   const locale = snapshot?.settings.locale ?? "zh-CN";
@@ -559,19 +735,62 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
     document.documentElement.style.colorScheme = getThemeSpec(resolvedTheme).mode;
   }, [locale, resolvedTheme, snapshot?.settings.reduceMotion]);
 
-  const setTimedNotice = (value: string | null) => {
+  const setTimedNotice = useCallback((value: string | null) => {
     setNotice(value);
     if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
     if (!value) return;
     noticeTimerRef.current = window.setTimeout(() => setNotice(null), 2200);
+  }, []);
+
+  const previousSource = useRef(active);
+  useEffect(() => {
+    if (isLab(previousSource.current) && active === LOCAL_SOURCE.id && remote.state.phase !== "ready") {
+      setTimedNotice(t(remote.state.problem ?? "remote.returned"));
+    }
+    previousSource.current = active;
+  }, [active, remote.state.phase, remote.state.problem, t, setTimedNotice]);
+
+  const catalogRequest = useRef(0);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const reconcile = (next: DesktopSnapshot) => {
+    const available = new Set((next.sources ?? []).filter(canBrowse).map((s) => s.id));
+    // The simulation catalog cannot revoke a separate live connection.
+    if (sourceCapabilities(next).live && remote.connection.snapshot().phase === "ready") {
+      available.add(remote.connection.target.id);
+    }
+    if (activeRef.current.startsWith("ssh-") && !available.has(activeRef.current)) {
+      setTimedNotice(t("ssh.localReturn"));
+    }
+    send({ available });
   };
+  const servers = useServerProfiles(simulations, async () => {
+    const serial = ++catalogRequest.current;
+    const next = await loadDesktopSnapshot();
+    if (serial !== catalogRequest.current) {
+      return;
+    }
+    reconcile(next);
+    setSnapshot((current) => current && {
+      ...current,
+      sources: next.sources,
+      sshProfilesUnavailable: next.sshProfilesUnavailable,
+    });
+  });
 
   const refresh = async () => {
     setLoading(true);
     setError(null);
     try {
+      const serial = ++catalogRequest.current;
       const next = await loadDesktopSnapshot();
-      setSnapshot(next);
+      if (serial === catalogRequest.current) {
+        if (next.personal && JSON.stringify(next.personal) !== JSON.stringify(snapshot?.personal)) {
+          send({ resetLocal: true });
+        }
+        reconcile(next);
+        setSnapshot(next);
+      }
     } catch (refreshError) {
       const message =
         refreshError instanceof Error ? refreshError.message : "Unknown error";
@@ -604,14 +823,17 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
     setError(null);
     try {
       const next = await updateDesktopSettings(patch);
-      setSnapshot(next);
+      setSnapshot((current) => current ? { ...next, sources: current.sources,
+        sshProfilesUnavailable: current.sshProfilesUnavailable } : next);
       if (!appearanceOnly) {
         setTimedNotice(translate(next.settings.locale, "saveSuccess"));
       }
     } catch (saveError) {
       const message =
         saveError instanceof Error ? saveError.message : "Unknown save error";
-      if (appearanceOnly && previous) setSnapshot(previous);
+      if (appearanceOnly && previous) {
+        setSnapshot((current) => current && { ...current, settings: previous.settings });
+      }
       setError(message);
       setTimedNotice(null);
     } finally {
@@ -621,6 +843,12 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<DesktopContextValue>(
     () => ({
+      api,
+      source,
+      selectSource,
+      remote,
+      servers,
+      localDrafts,
       snapshot,
       resolvedTheme,
       loading,
@@ -644,11 +872,11 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
       setReduceMotion: async (enabled) =>
         updateSettings({ reduceMotion: enabled }),
     }),
-    [snapshot, resolvedTheme, loading, saving, notice, error, settings, state, t]
+    [api, source, selectSource, remote, servers, localDrafts, dispatch, snapshot, resolvedTheme, loading, saving, notice, error, settings, state, t]
   );
 
   return (
-    <DesktopContext.Provider value={value}>{children}</DesktopContext.Provider>
+    <DesktopContext.Provider key={active} value={value}>{children}</DesktopContext.Provider>
   );
 }
 

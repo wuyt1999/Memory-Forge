@@ -1,3 +1,4 @@
+import { BlockTime, blockDate, projectReplies } from "./codex-replies";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Archive,
@@ -32,6 +33,7 @@ import {
   forwardRef,
   memo,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -44,14 +46,15 @@ import {
 import { ConfirmDialog, useConfirmDialog } from "@/components/ui/confirm-dialog";
 import { FloatingMenu } from "@/components/ui/floating-menu";
 import {
-  api,
   createPrompt,
   describeSaveError,
   listPrompts,
 } from "@/features/desktop/api";
 import type { MessageKey } from "@/features/desktop/i18n";
+import { eligibleMessage, RemoteActionsContext, withinLimit } from "@/features/sources/remote-message-actions";
 import { useDesktop } from "@/features/desktop/provider";
-import { hasBackupWrite } from "@/features/desktop/write-safety";
+import { CodexWriteWarning, useCodexWrite } from "./codex-write-report";
+import { hasBackupWrite, nativeCodexArchive, readOnlyCodex } from "@/features/desktop/write-safety";
 import type {
   EditLogEntry,
   EditorTarget,
@@ -65,6 +68,7 @@ import {
   isUuidLikeTitle,
   PLATFORM_LABELS,
 } from "@/features/session/session-list";
+import { useRemoteScroll } from "@/features/sources/use-remote-scroll";
 import { useTerminal } from "@/features/terminal/terminal-context";
 import { cn } from "@/lib/utils";
 
@@ -161,35 +165,19 @@ type DnaCellBucket = {
 };
 
 function formatBlockShortTime(block: TimelineBlock, locale: string): string {
-  const raw =
-    block.createdAt ??
-    (typeof block.sourceMeta?.createdAt === "string" ||
-    typeof block.sourceMeta?.createdAt === "number"
-      ? block.sourceMeta.createdAt
-      : typeof block.sourceMeta?.timestamp === "string" ||
-          typeof block.sourceMeta?.timestamp === "number"
-        ? block.sourceMeta.timestamp
-        : null);
-  if (!raw) return "";
-  const num = Number(raw);
-  let d: Date;
-  if (Number.isFinite(num) && num > 0) {
-    if (num > 10 ** 17) d = new Date(num / 1_000_000);
-    else if (num > 10 ** 15) d = new Date(num / 1000);
-    else if (num > 10 ** 12) d = new Date(num);
-    else d = new Date(num * 1000);
-  } else {
-    d = new Date(raw);
-  }
-  if (!Number.isFinite(d.getTime())) return "";
+  const d = blockDate(block);
+  if (!d) return "";
   return d.toLocaleTimeString(locale, {
     hour: "2-digit",
     minute: "2-digit",
   });
 }
 
-export function SessionDetail() {
-  const { t, state, dispatch, snapshot } = useDesktop();
+export function SessionDetail({ editSlotRef }: {
+  editSlotRef?: (node: HTMLDivElement | null) => void;
+}) {
+  const { api, t, state, dispatch, snapshot } = useDesktop();
+  const writeCodex = useCodexWrite();
   const locale = snapshot?.settings.locale ?? "zh-CN";
   const { startTerminal } = useTerminal();
   const { confirm, dialogProps: confirmDialogProps } = useConfirmDialog();
@@ -371,6 +359,9 @@ export function SessionDetail() {
   }, []);
 
   useEffect(() => {
+    if (!(snapshot && api.source.localTools)) {
+      return;
+    }
     let cancelled = false;
     api
       .listEditorTargets()
@@ -383,7 +374,7 @@ export function SessionDetail() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [api, snapshot]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -397,12 +388,12 @@ export function SessionDetail() {
   }, [sessionDetail?.sessionKey, globalSearchQuery]);
 
   useEffect(() => {
-    if (!sessionStatus) return;
+    if (!sessionStatus || sessionStatus.check) return;
     const timer = window.setTimeout(
       () => {
         dispatch({ type: "setSessionStatus", payload: null });
       },
-      sessionStatus.tone === "error" ? 6000 : 2400
+      sessionStatus.tone === "error" ? 8000 : 2400
     );
     return () => window.clearTimeout(timer);
   }, [dispatch, sessionStatus]);
@@ -459,8 +450,9 @@ export function SessionDetail() {
   const hasExportableToolCalls = blocks.some(
     (block) => (block.toolCalls?.length ?? 0) > 0
   );
+  const protectedCodex = readOnlyCodex(activePlatform, sessionDetail?.sessionKey);
   const canExportRawJsonl =
-    isTauriRuntime && ["claude", "codex", "pi"].includes(activePlatform);
+    !protectedCodex && isTauriRuntime && ["claude", "codex", "pi"].includes(activePlatform);
 
   const kiroExecutionPlaceholderBlocks = useMemo(() => {
     if (activePlatform !== "kiro-ide") return [];
@@ -473,7 +465,7 @@ export function SessionDetail() {
   }, [activePlatform, blocks]);
 
   // Filtered blocks for Causal Tape
-  const filteredBlocks = useMemo(() => {
+  const roleBlocks = useMemo(() => {
     if (roleFilter === "all") return blocks;
     if (roleFilter === "spike") {
       return blocks.filter(
@@ -483,11 +475,18 @@ export function SessionDetail() {
     return blocks.filter((b) => b.role === roleFilter);
   }, [blockTokensList, blocks, roleFilter]);
 
-  const blockIndexById = useMemo(() => {
-    const index = new Map<string, number>();
-    filteredBlocks.forEach((block, idx) => index.set(block.id, idx));
-    return index;
-  }, [filteredBlocks]);
+  const searchNeedle = inlineSearch.trim().toLowerCase();
+  const foldReplies = snapshot?.settings.foldCodexReplies;
+  const groupReplies = activePlatform === "codex" && roleFilter === "all";
+  const prepend = sessionDetail?.remoteView?.edge === "latest";
+  const remoteControls = useContext(RemoteActionsContext);
+  const inlineRemote = remoteControls?.editor;
+  const editingId = inlineRemote?.block.id ?? (!editingBlock?.sessionKey ||
+    editingBlock.sessionKey === sessionDetail?.sessionKey ? editingBlock?.id : undefined);
+  const { filteredBlocks, blockIndexById, headers } = useMemo(
+    () => projectReplies(roleBlocks, groupReplies, expandedKeys, searchNeedle, editingId, prepend, foldReplies),
+    [roleBlocks, groupReplies, expandedKeys, searchNeedle, editingId, prepend, foldReplies]
+  );
 
   // Calibrated DNA Spectrum Buckets (caps DOM nodes at 56 even on 1000-message sessions!)
   const dnaCells = useMemo<DnaCellBucket[]>(() => {
@@ -578,11 +577,13 @@ export function SessionDetail() {
         previewText: cleanPreview,
         questionPreview: nearUserText,
         answerPreview: nearAsstText || cleanPreview,
-        previewTime: formatBlockShortTime(repBlock, locale),
+        previewTime: activePlatform === "codex" && repBlock.role !== "user"
+          ? ""
+          : formatBlockShortTime(repBlock, locale),
       });
     }
     return cells;
-    }, [blockTokensList, blocks, forgedByTarget, locale, t]);
+    }, [activePlatform, blockTokensList, blocks, forgedByTarget, locale, t]);
 
   const maxDnaTok = useMemo(
     () => Math.max(3000, ...dnaCells.map((c) => c.tokens)),
@@ -592,6 +593,7 @@ export function SessionDetail() {
   const estimateVirtualItemSize = useCallback(
     (index: number) => {
       const b = filteredBlocks[index];
+      if (b && headers.get(b.id)?.open === false) return 32;
       const isEd = Boolean(
         b &&
           editingBlock &&
@@ -601,7 +603,7 @@ export function SessionDetail() {
       );
       return estimateMessageBlockSize(b, isEd);
     },
-    [editingBlock, filteredBlocks, sessionDetail?.sessionKey]
+    [editingBlock, filteredBlocks, headers, sessionDetail?.sessionKey]
   );
 
   const getVirtualItemKey = useCallback(
@@ -610,6 +612,7 @@ export function SessionDetail() {
   );
 
   const messageVirtualizer = useVirtualizer({
+    anchorTo: sessionDetail?.remoteView ? "end" : "start",
     count: filteredBlocks.length,
     getScrollElement: () => messageScrollRef.current,
     estimateSize: estimateVirtualItemSize,
@@ -621,8 +624,8 @@ export function SessionDetail() {
   });
 
   const virtualItems = messageVirtualizer.getVirtualItems();
+  useRemoteScroll(sessionDetail, messageVirtualizer, messageScrollRef, blockIndexById);
 
-  const searchNeedle = inlineSearch.trim().toLowerCase();
   const matchingBlockIds = useMemo(() => {
     if (!searchNeedle) return [] as string[];
     return filteredBlocks
@@ -679,15 +682,19 @@ export function SessionDetail() {
   }, [matchingBlockIds]);
 
   useEffect(() => {
-    messageScrollRef.current?.scrollTo({ top: 0 });
+    if (!sessionDetail?.remoteView?.edge) {
+      messageScrollRef.current?.scrollTo({ top: 0 });
+    }
     setExpandedKeys(new Set());
-  }, [sessionDetail?.sessionKey]);
+  }, [sessionDetail?.sessionKey, sessionDetail?.remoteView?.edge]);
 
-  const statusToast = sessionStatus ? (
+  const check = sessionStatus?.check;
+  const statusToast = sessionStatus && (!check || check.result === "pending") ? (
     <div
       aria-live="polite"
       className={cn(
-        "hud-mono pointer-events-none absolute top-[46px] left-1/2 z-30 line-clamp-3 max-w-[min(560px,calc(100%-2rem))] -translate-x-1/2 rounded-[4px] border bg-[var(--bg-panel)] px-2.5 py-1 text-[11px] break-words shadow-lg",
+        "hud-mono pointer-events-none absolute top-[46px] left-1/2 z-30 max-w-[min(560px,calc(100%-2rem))] -translate-x-1/2 rounded-[4px] border bg-[var(--bg-panel)] px-2.5 py-1 text-[11px] break-words shadow-lg",
+        "line-clamp-3",
         sessionStatus.tone === "success"
           ? "border-[var(--emerald-line)] text-[var(--emerald-fg)]"
           : "border-[var(--crimson-line)] text-[var(--crimson-fg)]"
@@ -710,7 +717,7 @@ export function SessionDetail() {
           {t("session.selectToView")}
         </p>
         <p className="mt-1 text-xs text-[var(--text-low)]">
-          {t("session.selectFromList")} · {t("hud.doubleClickEditHint")}
+          {t("session.selectFromList")} · {t(api.source.canEdit ? "hud.doubleClickEditHint" : "sources.readOnly")}
         </p>
       </section>
     );
@@ -719,7 +726,10 @@ export function SessionDetail() {
   const handleSaveAlias = async (newVal: string) => {
     try {
       await api.setAlias(activePlatform, sessionDetail.sessionKey, newVal);
-      const newTitle = newVal || sessionDetail.title || sessionDetail.sessionId;
+      const metadata = sessions.find((row) => row.platform === activePlatform &&
+        row.sessionKey === sessionDetail.sessionKey)?.codexMetadata;
+      const fallback = metadata ? metadata.title : sessionDetail.title;
+      const newTitle = newVal || fallback || sessionDetail.sessionId;
       dispatch({
         type: "setSessionDetail",
         payload: { ...sessionDetail, aliasTitle: newVal, title: newTitle },
@@ -777,6 +787,21 @@ export function SessionDetail() {
     const draft = { ...editingBlock, content };
     setSavingEdit(true);
     setEditError(null);
+    if (targetPlatform === "codex") {
+      try {
+        await writeCodex({
+          key: targetSessionKey,
+          targets: [{ id: draft.id, text: draft.content }],
+          inline: true,
+          run: () => api.editMessage(
+            targetPlatform, draft.id, draft.content, targetSessionKey, draft.originalContent
+          ),
+        });
+      } finally {
+        setSavingEdit(false);
+      }
+      return;
+    }
     dispatch({ type: "setSessionStatus", payload: null });
     try {
       await api.editMessage(
@@ -836,6 +861,13 @@ export function SessionDetail() {
     ) {
       return;
     }
+    if (activePlatform === "codex") {
+      return writeCodex({
+        key: targetSessionKey,
+        targets: [{ id: entry.editTarget, text: entry.oldContent }],
+        run: () => api.restoreMessage(activePlatform, entry.id, targetSessionKey),
+      });
+    }
     try {
       await api.restoreMessage(activePlatform, entry.id, targetSessionKey);
       const [updated, logs] = await Promise.all([
@@ -845,7 +877,10 @@ export function SessionDetail() {
       applyReloaded(targetSessionKey, updated, logs);
       dispatch({
         type: "setSessionStatus",
-        payload: { tone: "success", message: t("hud.revertedToast") },
+        payload: {
+          tone: "success",
+          message: t("hud.revertedToast"),
+        },
       });
     } catch (err) {
       dispatch({
@@ -868,6 +903,14 @@ export function SessionDetail() {
     ) {
       return;
     }
+    if (activePlatform === "codex") {
+      const id = block.editTarget || block.id;
+      return writeCodex({
+        key: sessionDetail.sessionKey,
+        targets: [{ id, text: "" }],
+        run: () => api.editMessage(activePlatform, id, "", sessionDetail.sessionKey, block.content),
+      });
+    }
     try {
       await api.editMessage(
         activePlatform,
@@ -883,7 +926,10 @@ export function SessionDetail() {
       applyReloaded(sessionDetail.sessionKey, updated, logs);
       dispatch({
         type: "setSessionStatus",
-        payload: { tone: "success", message: t("session.messageSaved") },
+        payload: {
+          tone: "success",
+          message: t("session.messageSaved"),
+        },
       });
     } catch (err) {
       dispatch({
@@ -894,6 +940,36 @@ export function SessionDetail() {
         },
       });
     }
+  };
+
+  const eraseOtherMessages = async (
+    targetSessionKey: string,
+    rows: Array<{ editTarget: string; expectedContent: string }>
+  ) => {
+    const result = await api.eraseMessages(activePlatform, targetSessionKey, rows);
+    const reloaded = await Promise.all([
+      api.getSessionDetail(activePlatform, targetSessionKey),
+      api.getEditLog(activePlatform, targetSessionKey),
+    ]).catch(() => null);
+    if (reloaded) applyReloaded(targetSessionKey, reloaded[0], reloaded[1]);
+    setDnaRangeStart(null);
+    setDnaRangeEnd(null);
+    dispatch({
+      type: "setSessionStatus",
+      payload: result.error
+        ? {
+            tone: "error",
+            message: t("hud.batchErasePartial", {
+              erased: result.erased,
+              total: result.total,
+              error: result.error,
+            }),
+          }
+        : {
+            tone: "success",
+            message: t("hud.batchErasedToast", { count: result.erased }),
+          },
+    });
   };
 
   const handleBatchEraseDnaRange = async () => {
@@ -907,12 +983,10 @@ export function SessionDetail() {
       .filter((b) => b.editable !== false && b.content.trim().length > 0);
 
     if (targetBlocks.length === 0) return;
+    const range = { start: loCell.startIndex + 1, end: hiCell.endIndex + 1 };
     if (
       !(await confirm({
-        title: t("hud.batchEraseTitle", {
-          start: loCell.startIndex + 1,
-          end: hiCell.endIndex + 1,
-        }),
+        title: t("hud.batchEraseTitle", range),
         description: t(
           hasBackupWrite(snapshot, activePlatform)
             ? "hud.batchEraseDesc"
@@ -926,39 +1000,24 @@ export function SessionDetail() {
     }
 
     const targetSessionKey = sessionDetail.sessionKey;
+    const rows = targetBlocks.map((b) => ({
+      editTarget: b.editTarget || b.id,
+      expectedContent: b.content,
+    }));
     setBatchErasing(true);
     try {
-      const result = await api.eraseMessages(
-        activePlatform,
-        targetSessionKey,
-        targetBlocks.map((b) => ({
-          editTarget: b.editTarget || b.id,
-          expectedContent: b.content,
-        }))
-      );
-      const reloaded = await Promise.all([
-        api.getSessionDetail(activePlatform, targetSessionKey),
-        api.getEditLog(activePlatform, targetSessionKey),
-      ]).catch(() => null);
-      if (reloaded) applyReloaded(targetSessionKey, reloaded[0], reloaded[1]);
-      setDnaRangeStart(null);
-      setDnaRangeEnd(null);
-      dispatch({
-        type: "setSessionStatus",
-        payload: result.error
-          ? {
-              tone: "error",
-              message: t("hud.batchErasePartial", {
-                erased: result.erased,
-                total: result.total,
-                error: result.error,
-              }),
-            }
-          : {
-              tone: "success",
-              message: t("hud.batchErasedToast", { count: result.erased }),
-            },
-      });
+      if (activePlatform === "codex") {
+        await writeCodex({
+          key: targetSessionKey,
+          targets: rows.map((row) => ({ id: row.editTarget, text: "" })),
+          run: () => api.eraseMessages(activePlatform, targetSessionKey, rows),
+          batch: true,
+        });
+        setDnaRangeStart(null);
+        setDnaRangeEnd(null);
+        return;
+      }
+      await eraseOtherMessages(targetSessionKey, rows);
     } catch (err) {
       dispatch({
         type: "setSessionStatus",
@@ -1419,9 +1478,10 @@ export function SessionDetail() {
   const detailLoading =
     Boolean(selectedSessionKey) &&
     selectedSessionKey !== sessionDetail.sessionKey;
-  const isStarred = sessions.find(
-    (s) => s.sessionKey === sessionDetail.sessionKey
-  )?.favorite;
+  const selectedRow = sessions.find(
+    (s) => s.platform === activePlatform && s.sessionKey === sessionDetail.sessionKey
+  );
+  const isStarred = selectedRow?.favorite;
   const resumeCommand = sessionDetail.commands?.resume;
   const forkCommand = sessionDetail.commands?.fork;
 
@@ -1463,9 +1523,23 @@ export function SessionDetail() {
           {PLATFORM_LABELS[activePlatform] ?? activePlatform}
         </span>
 
+        {protectedCodex && (
+          <span className="shrink-0 text-[11px] text-[var(--cyan-fg)]">
+            {sessionDetail.sessionKey.endsWith(".jsonl.zst") ? "Zstd" : t("session.archiveView")} · {t("sources.readOnly")}
+          </span>
+        )}
+
         {/* Inline Editable Session Title / Alias */}
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
-          {isEditingAlias ? (
+          {api.source.canManageMetadata === false && (
+            <span
+              className="truncate font-bold text-[13.5px] text-[var(--text-hi)]"
+              title={`${sessionDetail.title} · ID: ${sessionDetail.sessionId}`}
+            >
+              {sessionDetail.title || sessionDetail.sessionId}
+            </span>
+          )}
+          {api.source.canManageMetadata !== false && (isEditingAlias ? (
             <div className="flex items-center gap-1">
               <input
                 autoFocus
@@ -1508,7 +1582,7 @@ export function SessionDetail() {
               title={`${t("session.setAlias")} · ID: ${sessionDetail.sessionId}`}
             >
               <span className="truncate text-[13.5px] font-bold text-[var(--text-hi)]">
-                {sessionDetail.aliasTitle ||
+                {sessionDetail.aliasTitle || selectedRow?.codexMetadata?.title ||
                   (!isUuidLikeTitle(sessionDetail.title)
                     ? sessionDetail.title
                     : cleanHumanPreview(
@@ -1519,9 +1593,9 @@ export function SessionDetail() {
               </span>
               <Pencil className="size-3 shrink-0 text-[var(--text-low)] opacity-0 group-hover:opacity-100" />
             </button>
-          )}
+          ))}
 
-          <button
+          {api.source.canManageMetadata !== false && <button
             type="button"
             onClick={async () => {
               const isNow = await api.toggleFlag(
@@ -1546,7 +1620,7 @@ export function SessionDetail() {
             title={t("session.favorite")}
           >
             <Star className={cn("size-3.5", isStarred && "fill-current")} />
-          </button>
+          </button>}
         </div>
 
         {/* Right Stage Actions */}
@@ -1624,7 +1698,7 @@ export function SessionDetail() {
           )}
 
           {/* Export Split Popover */}
-          <div className="relative" ref={exportMenuRef}>
+          <div className="relative" hidden={!api.source.localTools} ref={exportMenuRef}>
             <button
               type="button"
               onClick={() => setExportMenuOpen((v) => !v)}
@@ -1725,6 +1799,18 @@ export function SessionDetail() {
             )}
           </div>
 
+          {editSlotRef && sessionDetail.sessionId && (
+            <button
+              aria-label={t("remote.copyId")}
+              className="hud-btn"
+              onClick={() => navigator.clipboard.writeText(sessionDetail.sessionId)}
+              title={`${t("remote.copyId")} · ${sessionDetail.sessionId}`}
+              type="button"
+            >
+              ID
+            </button>
+          )}
+          {editSlotRef && <div className="shrink-0" ref={editSlotRef} />}
           <button
             type="button"
             onClick={handleLocateNoiseSpike}
@@ -1842,6 +1928,7 @@ export function SessionDetail() {
             </div>
           )}
 
+          {api.source.canManageMetadata !== false && <>
           <button
             type="button"
             disabled={refreshing}
@@ -1863,6 +1950,7 @@ export function SessionDetail() {
 
           <button
             type="button"
+            disabled={nativeCodexArchive(activePlatform, sessionDetail.sessionKey)}
             onClick={async () => {
               if (
                 !(await confirm({
@@ -1900,8 +1988,18 @@ export function SessionDetail() {
           >
             <Archive className="size-3.5" />
           </button>
+          </>}
         </div>
       </header>
+      {check && check.result !== "pending" && check.key === sessionDetail.sessionKey &&
+        activePlatform === "codex" && (
+          <CodexWriteWarning
+            dismiss={() => dispatch({ type: "setSessionStatus", payload: null })}
+            key={check.id}
+            note={check.logFailed ? t("write.logFailed") : sessionStatus?.message}
+            result={check.result}
+          />
+        )}
 
       {/* ==================== SIGNATURE COMPONENT: CONTEXT DNA SPECTRUM BAR ==================== */}
       <div className="flex shrink-0 flex-col gap-1.5 border-b border-[var(--line-hair)] bg-[var(--bg-rack)] px-3 py-1.5 select-none">
@@ -2141,7 +2239,7 @@ export function SessionDetail() {
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                disabled={batchErasing}
+                disabled={protectedCodex || !api.source.canEdit || batchErasing}
                 onClick={() => void handleBatchEraseDnaRange()}
                 className="hud-btn hud-btn-danger h-[22px] text-[10.5px]"
               >
@@ -2151,6 +2249,7 @@ export function SessionDetail() {
                 </span>
               </button>
               <button
+                disabled={!api.source.localTools}
                 type="button"
                 onClick={() =>
                   void handleExportMarkdown(
@@ -2181,6 +2280,7 @@ export function SessionDetail() {
       <div className="relative min-h-0 flex-1 overflow-hidden">
         <div
           ref={messageScrollRef}
+          data-remote-timeline={sessionDetail.remoteView?.edge}
           className="h-full w-full min-h-0 overflow-y-auto pr-9 pl-3.5 md:pr-11 md:pl-6"
         >
           {filteredBlocks.length === 0 ? (
@@ -2209,6 +2309,7 @@ export function SessionDetail() {
               const block = filteredBlocks[virtualItem.index];
               if (!block) return null;
               const targetId = block.editTarget || block.id;
+              const header = headers.get(block.id);
               const forgedInfo = forgedByTarget.get(targetId);
               const isEditingThis =
                 editingBlock?.id === targetId &&
@@ -2224,7 +2325,19 @@ export function SessionDetail() {
                   data-index={virtualItem.index}
                   style={{ transform: `translateY(${virtualItem.start}px)` }}
                 >
-                  <CausalFrame
+                  {header && (
+                    <button
+                      aria-expanded={header.open}
+                      className="flex h-8 items-center gap-1 px-3 text-xs text-[var(--text-low)] hover:text-[var(--cyan)]"
+                      onClick={() => frameActions.toggleExpanded(header.key)}
+                      type="button"
+                    >
+                      <ChevronDown className={header.open ? "size-3" : "size-3 -rotate-90"} />
+                      {t(header.open ? "session.hideReply" : "session.showReply")}
+                    </button>
+                  )}
+                  {activePlatform === "codex" && block.role === "user" && <BlockTime block={block} />}
+                  {header?.open !== false && <CausalFrame
                     actions={frameActions}
                     arsenalPrompts={arsenalPrompts}
                     backupWrite={hasBackupWrite(snapshot, activePlatform)}
@@ -2251,7 +2364,7 @@ export function SessionDetail() {
                     savingEdit={savingEdit}
                     searchHighlight={searchNeedle}
                     t={t}
-                  />
+                  />}
                 </div>
               );
             })}
@@ -3323,12 +3436,22 @@ const InlineEditor = forwardRef<
     savingEdit: boolean;
     editError?: string | null;
     arsenalPrompts: PromptItem[] | null;
-    actions: FrameActions;
+    remote?: boolean;
+    progress?: string;
+    notice?: React.ReactNode;
+    release?: boolean;
+    blocked?: boolean;
+    actions: Pick<FrameActions, "commitEdit" | "cancelEdit" | "syncDraft"> & Partial<Pick<FrameActions, "loadArsenal">>;
     t: (key: MessageKey, params?: Record<string, string | number>) => string;
   }
 >(function InlineEditor(
   {
     targetId,
+    remote,
+    progress,
+    notice,
+    release,
+    blocked,
     backupWrite,
     initialContent,
     original,
@@ -3367,12 +3490,21 @@ const InlineEditor = forwardRef<
     }, 400);
   };
 
+  const tooLong = remote && !withinLimit(draft);
+  const saveLabel = t(release ? "remote.releaseSave" : "session.saveChanges");
+  const cannotSave = savingEdit || blocked || tooLong || (remote && (!draft.trim() || draft === original));
   const commit = () => {
+    if (cannotSave) {
+      return;
+    }
     clearSyncTimer();
     actions.commitEdit(draftRef.current);
   };
 
   const cancel = () => {
+    if (savingEdit) {
+      return;
+    }
     clearSyncTimer();
     actions.cancelEdit();
   };
@@ -3406,13 +3538,16 @@ const InlineEditor = forwardRef<
 
         <textarea
           autoFocus
+          readOnly={savingEdit}
           onBlur={flush}
           className="hud-mono min-h-[136px] w-full resize-y rounded-[6px] border border-[var(--line-strong)] bg-[var(--bg-void)] px-3 py-2 text-[13px] leading-relaxed text-[var(--text-hi)] outline-none focus:border-[var(--forge)]"
           onChange={(e) => handleChange(e.target.value)}
           onKeyDown={(e) => {
             if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
               e.preventDefault();
-              commit();
+              if (!release) {
+                commit();
+              }
             } else if (e.key === "Escape") {
               e.preventDefault();
               cancel();
@@ -3422,6 +3557,8 @@ const InlineEditor = forwardRef<
           value={draft}
         />
 
+        {notice}
+        {tooLong && <p role="alert">{t("remote.textLimit")}</p>}
         {editError && (
           <div
             className="hud-mono mt-2 rounded-[6px] border border-[var(--crimson-line)] bg-[var(--crimson-dim)] px-3 py-2 text-[11.5px] break-words whitespace-pre-wrap text-[var(--crimson-fg)]"
@@ -3434,15 +3571,15 @@ const InlineEditor = forwardRef<
         <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <span className="hud-mono text-[11px] text-[var(--text-mid)]">
-              <kbd className="hud-kbd">Ctrl+S</kbd> {t("save")} ·{" "}
+              {!release && <><kbd className="hud-kbd">Ctrl+S</kbd> {t("save")} ·{" "}</>}
               <kbd className="hud-kbd">Esc</kbd> {t("cancel")}
             </span>
 
-            <div className="relative">
+            {!remote && <div className="relative">
               <button
                 type="button"
                 onClick={() => {
-                  actions.loadArsenal();
+                  actions.loadArsenal?.();
                   setArsenalMenuOpen((v) => !v);
                 }}
                 className="hud-mono inline-flex items-center gap-1 rounded-[5px] border border-[var(--cyan-line)] bg-[var(--cyan-dim)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--cyan-fg)]"
@@ -3474,7 +3611,7 @@ const InlineEditor = forwardRef<
                   )}
                 </div>
               )}
-            </div>
+            </div>}
           </div>
 
           <div className="flex items-center gap-1.5">
@@ -3488,12 +3625,12 @@ const InlineEditor = forwardRef<
             </button>
             <button
               type="button"
-              disabled={savingEdit}
+              disabled={cannotSave}
               onClick={commit}
               className="hud-btn hud-btn-forge"
             >
               <Zap className="size-3" />
-              <span>{savingEdit ? t("loading") : t("session.saveChanges")}</span>
+              <span>{savingEdit ? progress ?? t("loading") : saveLabel}</span>
             </button>
           </div>
         </div>
@@ -3553,7 +3690,6 @@ const CausalFrame = memo(
   const [justCopied, setJustCopied] = useState(false);
   const thinkingKey = `${block.id}::thinking`;
   const longKey = `${block.id}::long`;
-  const thinkingExpanded = expandedKeys.has(thinkingKey);
   const longExpanded = expandedKeys.has(longKey);
   const toggleThinking = () => actions.toggleExpanded(thinkingKey);
   const toggleLong = () => actions.toggleExpanded(longKey);
@@ -3562,13 +3698,30 @@ const CausalFrame = memo(
     expandedKeys,
     onToggle: actions.toggleExpanded,
   };
-  const onStartEdit = () => actions.startEdit(block);
+  const remote = useContext(RemoteActionsContext);
+  const controls = block.editable === false && eligibleMessage(block) ? remote : null;
+  const activeEditor = controls?.editor;
+  const onStartEdit = () => {
+    if (controls) {
+      if (!controls.disabled) {
+        controls.select(block, false);
+      }
+    } else if (block.editable !== false) {
+      actions.startEdit(block);
+    }
+  };
   const onContextMenu = (e: React.MouseEvent) => actions.openContextMenu(e, block);
-  const onRevert = forgedInfo
+  const onRevert = block.editable !== false && forgedInfo
     ? () => actions.revert(forgedInfo.latest)
     : undefined;
   const onOpenAudit = actions.toggleAudit;
-  const onErase = () => actions.erase(block);
+  const onErase = () => {
+    if (controls) {
+      controls.select(block, true);
+    } else if (block.editable !== false) {
+      actions.erase(block);
+    }
+  };
   const onEraseToolCall = (toolCall: ToolCallBlock) =>
     actions.eraseToolCall(block, toolCall);
   const onLoadExecutionOutput = () => actions.loadExecutionOutput(block);
@@ -3585,6 +3738,7 @@ const CausalFrame = memo(
     searchHighlight &&
       block.content.toLowerCase().includes(searchHighlight.toLowerCase())
   );
+  const thinkingExpanded = isSearchHit || expandedKeys.has(thinkingKey);
   const displayContent =
     isLong && !longExpanded && !isSearchHit
       ? `${block.content.slice(0, LONG_BLOCK_PREVIEW_CHARS)}\n\n...`
@@ -3594,6 +3748,28 @@ const CausalFrame = memo(
     block.role === "assistant" &&
     block.content.trim() === "On it." &&
     block.editTarget?.includes("::execution::");
+
+  if (activeEditor && activeEditor.block.id === block.id && activeEditor.block.content === block.content) {
+    return (
+      <InlineEditor
+        actions={activeEditor}
+        arsenalPrompts={null}
+        backupWrite
+        blocked={activeEditor.blocked}
+        editError={activeEditor.error}
+        initialContent={activeEditor.draft.current}
+        original={block.content}
+        notice={activeEditor.waiting ?? activeEditor.notice}
+        release={activeEditor.release}
+        progress={t(activeEditor.release ? "remote.releaseProgress" : "remote.saving")}
+        ref={ref}
+        remote
+        savingEdit={activeEditor.saving}
+        t={t}
+        targetId={block.id}
+      />
+    );
+  }
 
   if (isEditing) {
     return (
@@ -3756,9 +3932,11 @@ const CausalFrame = memo(
               )}
             </button>
           )}
-          {block.editable !== false && (
+          {(block.editable !== false || controls) && (
             <>
               <button
+                aria-label={controls ? t("remote.pencil") : undefined}
+                disabled={controls?.disabled}
                 type="button"
                 onClick={onStartEdit}
                 className="grid size-5 place-items-center rounded text-[var(--text-mid)] hover:bg-[var(--forge-dim)] hover:text-[var(--forge-fg)]"
@@ -3767,6 +3945,8 @@ const CausalFrame = memo(
                 <Pencil className="size-3" />
               </button>
               <button
+                aria-label={controls ? t("remote.trash") : undefined}
+                disabled={controls?.disabled}
                 type="button"
                 onClick={onErase}
                 className="grid size-5 place-items-center rounded text-[var(--text-mid)] hover:bg-[var(--crimson-dim)] hover:text-[var(--crimson-fg)]"
@@ -3894,9 +4074,11 @@ const CausalFrame = memo(
                 <Copy className="size-3" />
               )}
             </button>
-            {block.editable !== false && (
+            {(block.editable !== false || controls) && (
               <>
                 <button
+                  aria-label={controls ? t("remote.pencil") : undefined}
+                  disabled={controls?.disabled}
                   type="button"
                   onClick={onStartEdit}
                   className="inline-flex items-center gap-1 rounded-[5px] px-1.5 py-0.5 text-[11px] text-[var(--text-low)] hover:bg-[var(--forge-dim)] hover:text-[var(--forge-fg)]"
@@ -3905,6 +4087,8 @@ const CausalFrame = memo(
                   <span>{t("hud.editMemory")}</span>
                 </button>
                 <button
+                  aria-label={controls ? t("remote.trash") : undefined}
+                  disabled={controls?.disabled}
                   type="button"
                   onClick={onErase}
                   className="inline-flex items-center gap-1 rounded-[5px] px-1.5 py-0.5 text-[11px] text-[var(--text-low)] hover:bg-[var(--crimson-dim)] hover:text-[var(--crimson-fg)]"

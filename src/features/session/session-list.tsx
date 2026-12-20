@@ -48,19 +48,20 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { api } from "@/features/desktop/api";
 import type { MessageKey } from "@/features/desktop/i18n";
+import { folderKey, projectGroupsFor } from "./project-groups";
 import { useDesktop } from "@/features/desktop/provider";
+import { nativeCodexArchive, readOnlyCodex } from "@/features/desktop/write-safety";
 import type { RawJsonlImportPreview, Session } from "@/features/desktop/types";
 import {
   readCachedDetail,
   writeCachedDetail,
 } from "@/features/session/detail-cache";
+import { detailKey } from "@/features/sources/model";
 import { useTerminal } from "@/features/terminal/terminal-context";
 import { cn } from "@/lib/utils";
 
 const PAGE_SIZE = 60;
-let handledLocateNonce = 0;
 const JSONL_TRANSFER_PLATFORMS = ["claude", "codex", "pi"] as const;
 const DEFAULT_FALLBACK_PLATFORMS = [
   "claude",
@@ -364,9 +365,29 @@ export function getSessionReadableTitle(
   return cleanedDisplay || session.sessionId.slice(0, 8) || untitledLabel;
 }
 
+function batchKeysByPlatform(selectedKeys: Set<string>, flag: "archived" | "favorite") {
+  const byPlatform = new Map<string, string[]>();
+  for (const composite of selectedKeys) {
+    const sep = composite.indexOf("::");
+    const plat = composite.slice(0, sep);
+    const sk = composite.slice(sep + 2);
+    if (flag === "archived" && nativeCodexArchive(plat, sk)) {
+      continue;
+    }
+    const list = byPlatform.get(plat) ?? [];
+    list.push(sk);
+    byPlatform.set(plat, list);
+  }
+  return byPlatform;
+}
+
 export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
   const navigate = useNavigate();
-  const { t, state, dispatch, snapshot } = useDesktop();
+  const { api, source, t, state, dispatch, snapshot } = useDesktop();
+  const [unavailable, setUnavailable] = useState(false);
+  const [sshDetail, setSshDetail] = useState<"idle" | "loading" | "failed">("idle");
+  const [retry, setRetry] = useState(0);
+  const handledLocateNonce = useRef(0);
   const { startTerminal } = useTerminal();
   const currentPlatform = state.currentPlatform;
   const sessions = state.sessions;
@@ -519,9 +540,9 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
 
   const fetchSessionFeed = useCallback(
     async (offset = 0) => {
-      if (currentPlatform !== "all") {
+      if (currentPlatform !== "all" || source.kind !== "local") {
         const page = await api.getSessions(
-          currentPlatform,
+          source.kind === "local" ? currentPlatform : "codex",
           searchQuery,
           PAGE_SIZE,
           offset,
@@ -569,7 +590,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
         },
       };
     },
-    [currentPlatform, platformsToQueryInAll, searchQuery, showArchived]
+    [api, currentPlatform, platformsToQueryInAll, searchQuery, showArchived, source.kind]
   );
 
   // Load session list
@@ -579,6 +600,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
     const requestId = ++requestIdRef.current;
 
     setLoading(true);
+    setUnavailable(false);
     fetchSessionFeed(0)
       .then((page) => {
         if (cancelled || requestId !== requestIdRef.current) return;
@@ -587,7 +609,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
         setAllCursors(page.cursors);
         if (page.searchIndex) setSearchIndex(page.searchIndex);
 
-        if (page.items.length > 0 && !selectedSessionKey) {
+        if (source.kind === "local" && page.items.length > 0 && !selectedSessionKey) {
           const first = page.items[0];
           dispatch({
             type: "selectSession",
@@ -596,7 +618,10 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
         }
       })
       .catch(() => {
-        if (cancelled || requestId !== requestIdRef.current) return;
+        if (cancelled || requestId !== requestIdRef.current) {
+          return;
+        }
+        setUnavailable(true);
         dispatch({ type: "setSessions", payload: [] });
         setTotalCount(0);
         setAllCursors({});
@@ -610,7 +635,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
     return () => {
       cancelled = true;
     };
-  }, [dispatch, fetchSessionFeed, Boolean(snapshot)]);
+  }, [dispatch, fetchSessionFeed, Boolean(snapshot), retry, source.kind]);
 
   useEffect(() => {
     setSelectionMode(false);
@@ -638,6 +663,9 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
 
   // Load session detail whenever selected session changes
   useEffect(() => {
+    if (source.kind === "ssh") {
+      setSshDetail(selectedSessionKey ? "loading" : "idle");
+    }
     if (!selectedSessionKey) {
       dispatch({ type: "setSessionDetail", payload: null });
       dispatch({ type: "setEditLog", payload: [] });
@@ -646,8 +674,9 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
     const targetPlatform =
       selectedSessionPlatform ||
       (currentPlatform === "all" ? "claude" : currentPlatform);
-    const cacheKey = `${targetPlatform}::${selectedSessionKey}`;
-    const cached = readCachedDetail(cacheKey);
+    const cacheKey = detailKey(source.id, targetPlatform, selectedSessionKey);
+    const cached = source.kind === "local" && !readOnlyCodex(targetPlatform, selectedSessionKey)
+      ? readCachedDetail(cacheKey) : null;
     if (cached) {
       dispatch({ type: "setSessionDetail", payload: cached.detail });
       dispatch({ type: "setEditLog", payload: cached.logs });
@@ -656,24 +685,32 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
     const timer = window.setTimeout(
       () => {
         Promise.all([
-          api.getSessionDetail(targetPlatform, selectedSessionKey),
+          api.getSessionDetail(targetPlatform, selectedSessionKey, true),
           api.getEditLog(targetPlatform, selectedSessionKey),
         ])
           .then(([detail, logs]) => {
             if (cancelled) return;
+            setSshDetail("idle");
             dispatch({ type: "setSessionDetail", payload: detail });
             dispatch({ type: "setEditLog", payload: logs });
           })
           .catch(() => {
             if (cancelled) return;
             if (!cached) {
+              if (source.kind === "ssh") {
+                setSshDetail("failed");
+              } else {
+                setUnavailable(true);
+              }
               dispatch({ type: "setSessionDetail", payload: null });
               dispatch({ type: "setEditLog", payload: [] });
             }
-            dispatch({
-              type: "setSessionStatus",
-              payload: { tone: "error", message: t("hud.sessionLoadFailed") },
-            });
+            if (source.kind !== "ssh") {
+              dispatch({
+                type: "setSessionStatus",
+                payload: { tone: "error", message: t("hud.sessionLoadFailed") },
+              });
+            }
           });
       },
       cached ? 200 : 120
@@ -682,21 +719,27 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [currentPlatform, dispatch, selectedSessionKey, selectedSessionPlatform, t]);
+  }, [api, currentPlatform, dispatch, retry, selectedSessionKey, selectedSessionPlatform, source.id, source.kind, t]);
 
   useEffect(() => {
     const detail = state.sessionDetail;
-    if (!detail || detail.sessionKey !== selectedSessionKey) return;
+    if (source.kind !== "local" || !detail || detail.sessionKey !== selectedSessionKey ||
+        detail.platform !== selectedSessionPlatform) {
+      return;
+    }
+    if (readOnlyCodex(detail.platform, detail.sessionKey)) {
+      return;
+    }
     writeCachedDetail(
-      `${detail.platform}::${detail.sessionKey}`,
+      detailKey(source.id, detail.platform, detail.sessionKey),
       detail,
       state.editLog
     );
-  }, [selectedSessionKey, state.editLog, state.sessionDetail]);
+  }, [selectedSessionKey, selectedSessionPlatform, source.id, source.kind, state.editLog, state.sessionDetail]);
 
   // Handle "Locate Active Session in Sidebar" (Rin F-182)
   useEffect(() => {
-    if (state.locateRequestNonce === handledLocateNonce || !selectedSessionKey) {
+    if (state.locateRequestNonce === handledLocateNonce.current || !selectedSessionKey) {
       return;
     }
     const plat = selectedSessionPlatform || currentPlatform;
@@ -705,18 +748,16 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
       (s) => s.sessionKey === selectedSessionKey && s.platform === plat
     );
     if (!matched && loading) return;
-    handledLocateNonce = state.locateRequestNonce;
+    handledLocateNonce.current = state.locateRequestNonce;
     if (!matched) return;
     setPinnedCollapsed(false);
     setProjectsCollapsed(false);
-    if (matched.cwd) {
-      const folderKey = formatWorkspaceShortName(matched.cwd);
-      setCollapsedFolders((prev) => {
-        const next = new Set(prev);
-        next.delete(folderKey);
-        return next;
-      });
-    }
+    const key = folderKey(matched);
+    setCollapsedFolders((prev) => {
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
     requestAnimationFrame(() =>
       requestAnimationFrame(() => {
         const el = listScrollRef.current?.querySelector<HTMLElement>(
@@ -768,38 +809,9 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
     const pinned = displaySessions.filter((s) => s.favorite);
     const unpinned = displaySessions.filter((s) => !s.favorite);
 
-    const groupMap = new Map<
-      string,
-      { label: string; fullCwd: string; items: Session[]; latestTs: number }
-    >();
-    const ungroupedKey = "__ungrouped__";
-
-    for (const s of unpinned) {
-      const rawCwd = s.cwd?.trim() ?? "";
-      const folderKey = rawCwd ? formatWorkspaceShortName(rawCwd) : ungroupedKey;
-      const existing = groupMap.get(folderKey);
-      const ts = parseSessionTimestampMs(s.updatedAt);
-      if (existing) {
-        existing.items.push(s);
-        if (ts > existing.latestTs) existing.latestTs = ts;
-      } else {
-        groupMap.set(folderKey, {
-          label: rawCwd ? folderKey : t("hud.ungroupedSessions"),
-          fullCwd: rawCwd,
-          items: [s],
-          latestTs: ts,
-        });
-      }
-    }
-
-    const groups = Array.from(groupMap.entries())
-      .map(([key, val]) => ({ key, ...val }))
-      .sort((a, b) => {
-        if (a.key === ungroupedKey) return 1;
-        if (b.key === ungroupedKey) return -1;
-        return b.latestTs - a.latestTs;
-      });
-
+    const groups = projectGroupsFor(
+      unpinned, parseSessionTimestampMs, formatWorkspaceShortName, t("hud.ungroupedSessions")
+    );
     return { pinnedSessions: pinned, projectGroups: groups };
   }, [displaySessions, t]);
 
@@ -844,7 +856,12 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
         setTotalCount(page.total);
         setAllCursors(page.cursors);
       }
-      if (dash) dispatch({ type: "setDashboard", payload: dash });
+      if (requestId !== requestIdRef.current) {
+        return;
+      }
+      if (dash) {
+        dispatch({ type: "setDashboard", payload: dash });
+      }
 
       const { key: targetKey, platform: targetPlatform } =
         latestSelectionRef.current;
@@ -856,14 +873,20 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
           api.getSessionDetail(targetPlat, targetKey),
           api.getEditLog(targetPlat, targetKey),
         ]);
-        if (latestSelectionRef.current.key === targetKey) {
+        if (requestId === requestIdRef.current && latestSelectionRef.current.key === targetKey &&
+            latestSelectionRef.current.platform === targetPlatform) {
           dispatch({ type: "setSessionDetail", payload: detail });
           dispatch({ type: "setEditLog", payload: logs });
         }
       }
+      setUnavailable(false);
       setRefreshDone(true);
       setTimeout(() => setRefreshDone(false), 1200);
     } catch {
+      if (requestId !== requestIdRef.current) {
+        return;
+      }
+      setUnavailable(true);
       dispatch({
         type: "setSessionStatus",
         payload: { tone: "error", message: t("session.refreshFailed") },
@@ -878,7 +901,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
     const requestId = requestIdRef.current;
     setLoadingMore(true);
     try {
-      if (currentPlatform === "all") {
+      if (currentPlatform === "all" && source.kind === "local") {
         const pending = Object.entries(allCursors).filter(
           ([, cursor]) => cursor.loaded < cursor.total
         );
@@ -917,7 +940,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
       }
 
       const page = await api.getSessions(
-        currentPlatform,
+        source.kind === "local" ? currentPlatform : "codex",
         searchQuery,
         PAGE_SIZE,
         sessions.length,
@@ -932,7 +955,9 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
       dispatch({ type: "setSessions", payload: merged });
       setTotalCount(page.total);
     } catch {
-      // ignore
+      if (requestId === requestIdRef.current) {
+        setUnavailable(true);
+      }
     } finally {
       setLoadingMore(false);
     }
@@ -1079,7 +1104,8 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
     setRenamingKey(null);
     try {
       await api.setAlias(session.platform, session.sessionKey, trimmed);
-      const nextTitle = trimmed || session.displayTitle || session.sessionId;
+      const fallback = session.codexMetadata ? session.codexMetadata.title : session.displayTitle;
+      const nextTitle = trimmed || fallback || session.sessionId;
       dispatch({
         type: "updateSession",
         payload: {
@@ -1152,15 +1178,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
     if (selectedKeys.size === 0) return;
     setBatchOperating(true);
     try {
-      const byPlatform = new Map<string, string[]>();
-      for (const composite of selectedKeys) {
-        const sep = composite.indexOf("::");
-        const plat = composite.slice(0, sep);
-        const sk = composite.slice(sep + 2);
-        const list = byPlatform.get(plat) ?? [];
-        list.push(sk);
-        byPlatform.set(plat, list);
-      }
+      const byPlatform = batchKeysByPlatform(selectedKeys, flag);
       let affected = 0;
       for (const [plat, keys] of byPlatform.entries()) {
         affected += await api.batchSetFlag(plat, keys, flag, set);
@@ -1190,7 +1208,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
   };
 
   const remaining =
-    currentPlatform === "all"
+    currentPlatform === "all" && source.kind === "local"
       ? Object.values(allCursors).reduce(
           (sum, cursor) => sum + Math.max(0, cursor.total - cursor.loaded),
           0
@@ -1283,7 +1301,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
           <button
             type="button"
             onClick={handleChooseImport}
-            disabled={probingImport}
+            disabled={!source.localTools || probingImport}
             className="grid size-6 shrink-0 place-items-center rounded-[5px] text-[var(--text-low)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-hi)]"
             title={t("session.importJsonl")}
           >
@@ -1446,6 +1464,20 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
         </div>
       )}
 
+      {sshDetail === "loading" && (
+        <p className="px-3 py-2 text-[var(--cyan-fg)] text-xs" role="status">
+          {t("ssh.detailLoading")}
+        </p>
+      )}
+      {(unavailable || sshDetail === "failed") && (
+        <div className="px-3 py-2 text-[var(--crimson-fg)] text-xs" role="alert">
+          {t(unavailable ? "sources.unavailable" : "ssh.detailError")}
+          <button className="hud-btn ml-1" onClick={() => setRetry((n) => n + 1)} type="button">
+            {t("sources.retry")}
+          </button>
+        </div>
+      )}
+
       {/* Search Index Building Banner */}
       {searchQuery.trim() && searchIndex.supported && searchIndex.running && (
         <div className="hud-mono border-b border-[var(--forge-line)] bg-[var(--forge-dim)] px-2.5 py-1 text-[10px] text-[var(--forge-fg)]">
@@ -1463,6 +1495,11 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
       >
         {loading && displaySessions.length === 0 ? (
           <div className="space-y-1 px-1 pt-2">
+            {source.kind === "ssh" && (
+              <p className="px-1 text-[var(--cyan-fg)] text-xs" role="status">
+                {t("ssh.listLoading")}
+              </p>
+            )}
             {[1, 2, 3, 4, 5, 6].map((i) => (
               <div
                 key={i}
@@ -1471,7 +1508,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
             ))}
           </div>
         ) : displaySessions.length === 0 ? (
-          <div className="px-2 py-8 text-center text-xs text-[var(--text-low)]">
+          <div className="px-2 py-8 text-center text-[var(--text-low)] text-xs" hidden={unavailable}>
             <p>
               {workspaceFilterActive
                 ? t("hud.workspaceFilterEmpty")
@@ -1632,6 +1669,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
             x={ctxMenu.x}
             y={ctxMenu.y}
           >
+          {source.localTools && <>
           <button
             type="button"
             onClick={() => {
@@ -1702,6 +1740,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
           </button>
 
           <div className="my-1 border-t border-[var(--line-subtle)]" />
+          </>}
 
           <button
             type="button"
@@ -1803,6 +1842,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
 
           <button
             type="button"
+            disabled={nativeCodexArchive(ctxMenu.session.platform, ctxMenu.session.sessionKey)}
             onClick={() => {
               const s = ctxMenu.session;
               setCtxMenu(null);
@@ -2147,7 +2187,8 @@ function PlatformSwitcher({
                     )}
                     data-highlighted={idx === highlight}
                     onClick={() => choose(option.platform)}
-                    onMouseEnter={() => setHighlight(idx)}
+                    // Opening under a stationary pointer must not undo keyboard navigation.
+                    onMouseMove={() => setHighlight(idx)}
                     role="option"
                     type="button"
                   >
@@ -2238,7 +2279,8 @@ function RinSessionRow({
   const subagentCount = countSubagents(session);
   const highlight = selectionMode ? isMultiSelected : isSelected;
   const relTime = formatCompactTime(session.updatedAt, isEn);
-  const readableTitle = getSessionReadableTitle(session, untitledLabel);
+  const readableTitle = session.aliasTitle || session.codexMetadata?.title ||
+    getSessionReadableTitle(session, untitledLabel);
 
   useEffect(() => {
     if (autoExpandSubagents) setAgentsExpanded(true);
@@ -2268,6 +2310,11 @@ function RinSessionRow({
           </span>
         ) : (
           <PlatformMark platform={session.platform} size={13} />
+        )}
+        {readOnlyCodex(session.platform, session.sessionKey) && (
+          <span className="hud-mono shrink-0 text-[10px] text-[var(--cyan-fg)]">
+            {session.sourceLabel === "Zstd" ? "Zstd" : <Archive className="size-3" />}
+          </span>
         )}
 
         {isRenaming ? (
@@ -2312,6 +2359,7 @@ function RinSessionRow({
               </button>
               <button
                 type="button"
+                disabled={nativeCodexArchive(session.platform, session.sessionKey)}
                 onClick={(e) => onToggleArchive(session, e)}
                 className="grid size-5 place-items-center rounded-[4px] text-[var(--text-low)] hover:bg-[var(--bg-void)] hover:text-[var(--crimson-fg)]"
               >

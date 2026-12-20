@@ -12,10 +12,10 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { ConfirmDialog, useConfirmDialog } from "@/components/ui/confirm-dialog";
-import { api } from "@/features/desktop/api";
 import type { MessageKey } from "@/features/desktop/i18n";
 import { useDesktop } from "@/features/desktop/provider";
-import { hasBackupWrite } from "@/features/desktop/write-safety";
+import { useCodexWrite } from "./codex-write-report";
+import { hasBackupWrite, readOnlyCodex } from "@/features/desktop/write-safety";
 import type { EditLogEntry } from "@/features/desktop/types";
 import { cn } from "@/lib/utils";
 
@@ -81,7 +81,8 @@ function DiffBlock({
 }
 
 export function EditLogPanel() {
-  const { t, state, dispatch, snapshot } = useDesktop();
+  const { api, t, state, dispatch, snapshot } = useDesktop();
+  const writeCodex = useCodexWrite();
   const { confirm, dialogProps } = useConfirmDialog();
   const editLog = state.editLog;
   const selectedSessionKey =
@@ -92,6 +93,10 @@ export function EditLogPanel() {
     state.selectedSessionPlatform ||
     (state.currentPlatform !== "all" ? state.currentPlatform : "claude");
 
+  const readOnly = !api.source.canEdit || readOnlyCodex(activePlatform, selectedSessionKey);
+  const guarantee = hasBackupWrite(snapshot, activePlatform)
+    ? t("hud.safeWriteGuarantee")
+    : t("hud.editLogOnlyGuarantee");
   const [expandedId, setExpandedId] = useState<number | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshDone, setRefreshDone] = useState(false);
@@ -122,6 +127,13 @@ export function EditLogPanel() {
     ) {
       return;
     }
+    if (activePlatform === "codex") {
+      return writeCodex({
+        key: selectedSessionKey,
+        targets: [{ id: entry.editTarget, text: entry.oldContent }],
+        run: () => api.restoreMessage(activePlatform, entry.id, selectedSessionKey),
+      });
+    }
     try {
       await api.restoreMessage(activePlatform, entry.id, selectedSessionKey);
       const [logs, detail] = await Promise.all([
@@ -132,7 +144,10 @@ export function EditLogPanel() {
       dispatch({ type: "setSessionDetail", payload: detail });
       dispatch({
         type: "setSessionStatus",
-        payload: { tone: "success", message: t("session.messageSaved") },
+        payload: {
+          tone: "success",
+          message: t("session.messageSaved"),
+        },
       });
     } catch (err) {
       console.error("Failed to restore message:", err);
@@ -212,7 +227,7 @@ export function EditLogPanel() {
             {editLog.length > 0 && (
               <button
                 type="button"
-                disabled={deletingId !== null}
+                disabled={readOnly || deletingId !== null}
                 onClick={() => void handleClear()}
                 className="hud-btn hud-btn-danger h-6 px-2 text-[10.5px]"
               >
@@ -320,6 +335,7 @@ export function EditLogPanel() {
                     </button>
                     <button
                       type="button"
+                      disabled={readOnly}
                       onClick={() => void handleRestore(entry)}
                       className="hud-btn h-6 flex-1 justify-center border-[var(--cyan-line)] bg-[var(--cyan-dim)] text-[10.5px] text-[var(--cyan-fg)]"
                     >
@@ -328,7 +344,7 @@ export function EditLogPanel() {
                     </button>
                     <button
                       type="button"
-                      disabled={deletingId === entry.id}
+                      disabled={readOnly || deletingId === entry.id}
                       onClick={() => void handleDelete(entry)}
                       className="hud-btn hud-btn-danger h-6 px-2 text-[10.5px]"
                       title={t("editLog.delete")}
@@ -344,9 +360,7 @@ export function EditLogPanel() {
 
         {/* Footer Safety Guarantee */}
         <div className="hud-mono shrink-0 border-t border-[var(--line-hair)] bg-[var(--bg-panel)] px-3.5 py-2 text-[10px] text-[var(--text-low)]">
-          {hasBackupWrite(snapshot, activePlatform)
-            ? t("hud.safeWriteGuarantee")
-            : t("hud.editLogOnlyGuarantee")}
+          {readOnly ? t("sources.readOnly") : guarantee}
         </div>
       </aside>
       <ConfirmDialog {...dialogProps} />

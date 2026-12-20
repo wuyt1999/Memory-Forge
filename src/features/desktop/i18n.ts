@@ -1,6 +1,9 @@
 import type { LocaleId } from "@/features/desktop/types";
 
+import { sshEn, sshZh } from "@/features/sources/ssh-strings";
+
 export type MessageKey =
+  | keyof typeof sshZh
   // App
   | "appName"
   | "appNameEn"
@@ -51,6 +54,10 @@ export type MessageKey =
   | "closeBehaviorDesc"
   | "launchOnStartup"
   | "launchOnStartupDesc"
+  | "foldCodexReplies"
+  | "foldCodexRepliesDesc"
+  | "hideUntitledRemote"
+  | "hideUntitledRemoteDesc"
   | "reduceMotion"
   | "reduceMotionDesc"
   | "terminalSection"
@@ -120,6 +127,8 @@ export type MessageKey =
   | "importFailed"
   // About
   | "aboutTitle"
+  | "aboutEdition"
+  | "aboutUpstream"
   | "aboutDesc"
   | "localFirst"
   | "editMemory"
@@ -170,6 +179,16 @@ export type MessageKey =
   | "session.aliasSaved"
   | "session.aliasSaveFailed"
   | "session.messageSaved"
+  | "write.mismatch"
+  | "write.unread"
+  | "write.partial"
+  | "write.unknown"
+  | "write.old"
+  | "write.changed"
+  | "write.dismiss"
+  | "write.pending"
+  | "write.logFailed"
+  | "write.backups"
   | "session.refreshFailed"
   | "session.editorTitle"
   | "session.editorHelper"
@@ -185,6 +204,8 @@ export type MessageKey =
   | "session.terminalOpenFailed"
   | "session.filter.all"
   | "session.filter.user"
+  | "session.showReply"
+  | "session.hideReply"
   | "session.filter.assistant"
   | "session.filter.thinking"
   | "session.totalMessages"
@@ -465,6 +486,16 @@ export type MessageKey =
   | "hud.viewPrompt"
   | "hud.vaultKeyTitle"
   | "hud.unlock"
+  | "sources.label"
+  | "sources.local"
+  | "sources.mock"
+  | "sources.offline"
+  | "sources.profilesUnavailable"
+  | "sources.readOnly"
+  | "sources.unavailable"
+  | "sources.retry"
+  | "hud.labMode"
+  | "hud.labDescription"
   | "hud.settingsSubtitle"
   | "hud.aboutAndUpdate"
   | "hud.themeDualDesc"
@@ -533,6 +564,17 @@ export type MessageKey =
 
 const messages: Record<LocaleId, Record<MessageKey, string>> = {
   "zh-CN": {
+    ...sshZh,
+    "write.mismatch": "回读内容不一致，请刷新后核对，勿重复保存",
+    "write.unread": "已保存，回读失败，请刷新后核对",
+    "write.partial": "仅部分写入，请核对记录",
+    "write.unknown": "写入结果未知，请先核对文件，勿重复提交",
+    "write.old": "当前文件与上次提交前的版本一致。",
+    "write.changed": "与上次提交前的文件不同，请核对内容后再操作",
+    "write.dismiss": "关闭写入警告",
+    "write.pending": "正在保存并回读…",
+    "write.logFailed": "编辑日志刷新失败，请重新打开会话。",
+    "write.backups": "更新后的备份列表未包含原版本，请检查。",
     appName: "记忆锻造",
     appNameEn: "Memory Forge",
     dashboard: "总览",
@@ -578,6 +620,10 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     closeBehaviorDesc: "窗口关闭后保留后台常驻，适合常驻型工具。",
     launchOnStartup: "开机自动启动",
     launchOnStartupDesc: "让应用跟随系统启动。",
+    foldCodexReplies: "默认折叠 GPT 回复",
+    foldCodexRepliesDesc: "本机和远程 Codex 对话可单独展开回复",
+    hideUntitledRemote: "隐藏无标题的远程会话",
+    hideUntitledRemoteDesc: "关闭后可按 ID 或文件名查看会话",
     reduceMotion: "减少动画",
     reduceMotionDesc: "对低性能设备更友好。",
     terminalSection: "首选终端",
@@ -645,7 +691,9 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     importSuccess: "成功导入 {count} 个提示词",
     importFailed: "导入失败",
     aboutTitle: "关于记忆锻造",
-    aboutDesc: "本地 AI 会话管理工具，让你改写 AI 记忆，精准操控对话历史。",
+    aboutEdition: "非官方增强版",
+    aboutUpstream: "原项目 GitHub",
+    aboutDesc: "由 {maintainer} 独立维护，基于 VoidCraft 的 Memory Forge，增强了 Codex 兼容性与 SSH 远程会话管理。",
     localFirst: "100% 本地运行",
     editMemory: "记忆操控",
     multiPlatform: "多平台统一",
@@ -709,6 +757,8 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     "session.filter.all": "全部",
     "session.filter.user": "用户",
     "session.filter.assistant": "助手",
+    "session.showReply": "展开 GPT 回复",
+    "session.hideReply": "收起 GPT 回复",
     "session.filter.thinking": "思考",
     "session.totalMessages": "共 {count} 条消息",
     "session.export": "导出",
@@ -986,6 +1036,16 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     "hud.viewPrompt": "查看",
     "hud.vaultKeyTitle": "输入解锁口令",
     "hud.unlock": "解锁",
+    "sources.label": "数据源",
+    "sources.local": "本机",
+    "sources.mock": "模拟服务器 {name}",
+    "sources.offline": "未连接",
+    "sources.profilesUnavailable": "无法加载 SSH 服务器配置",
+    "sources.readOnly": "只读",
+    "sources.unavailable": "当前数据源加载失败，请重试或切换数据源。",
+    "sources.retry": "重试",
+    "hud.labMode": "开发版 · 测试数据",
+    "hud.labDescription": "仅加载合成的 Codex 会话。终端、外部编辑器、导入导出和更新检查已停用。",
     "hud.settingsSubtitle": "系统与本地平台适配器设置",
     "hud.aboutAndUpdate": "关于与检查更新",
     "hud.themeDualDesc": "提供深色与浅色两套高对比精密配色。",
@@ -1035,7 +1095,7 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     "hud.sessionLoadFailed": "无法加载该会话（可能已被删除或移动），可关闭此页签",
     "hud.vaultWrongKey": "口令不对",
     "hud.ptyResizeHint": "上下拖拽调整终端高度 · 拖到底自动收起 · 双击恢复默认",
-    "hud.qqGroupLabel": "QQ群",
+    "hud.qqGroupLabel": "原项目 QQ 群",
     "hud.updateVersionLine": "当前 v{current} → 最新 v{latest}",
     "hud.codexProjectRootHint": "例如 F:\\workspace；留空显示全部 Codex 会话",
     "hud.copyResumeFailed": "无法获取或复制恢复命令",
@@ -1053,6 +1113,17 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     "hud.scrollTabsRight": "向右滚动页签",
   },
   en: {
+    ...sshEn,
+    "write.mismatch": "Readback differs. Refresh and check before saving again.",
+    "write.unread": "Saved. Readback failed. Refresh to verify.",
+    "write.partial": "Partial write. Check the affected messages.",
+    "write.unknown": "Write outcome unknown. Inspect before retrying.",
+    "write.old": "Matches the version before the last attempt.",
+    "write.changed": "Different from the previous file. Check the contents before proceeding.",
+    "write.dismiss": "Dismiss write warning",
+    "write.pending": "Saving and reading back…",
+    "write.logFailed": "Edit history refresh failed. Reopen the session.",
+    "write.backups": "Original version missing from the backup list. Check before proceeding.",
     appName: "Memory Forge",
     appNameEn: "Memory Forge",
     dashboard: "Overview",
@@ -1098,6 +1169,10 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     closeBehaviorDesc: "Keep the app resident when the main window is closed.",
     launchOnStartup: "Launch on startup",
     launchOnStartupDesc: "Let the app follow system startup.",
+    foldCodexReplies: "Collapse GPT replies by default",
+    foldCodexRepliesDesc: "Expand individual replies in local and remote Codex chats",
+    hideUntitledRemote: "Hide untitled remote sessions",
+    hideUntitledRemoteDesc: "Turn off to see sessions by ID or filename",
     reduceMotion: "Reduce motion",
     reduceMotionDesc: "Better for lower-powered machines.",
     terminalSection: "Preferred Terminal",
@@ -1165,7 +1240,9 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     importSuccess: "Successfully imported {count} prompts",
     importFailed: "Import failed",
     aboutTitle: "About Memory Forge",
-    aboutDesc: "Local AI session manager — edit AI's memory, take control of conversation history.",
+    aboutEdition: "Unofficial enhanced edition",
+    aboutUpstream: "Upstream GitHub",
+    aboutDesc: "Maintained independently by {maintainer}. Based on Memory Forge by VoidCraft, with improved Codex support and SSH session management.",
     localFirst: "100% Local",
     editMemory: "Memory Manipulation",
     multiPlatform: "Multi-platform",
@@ -1229,6 +1306,8 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     "session.filter.all": "All",
     "session.filter.user": "User",
     "session.filter.assistant": "Assistant",
+    "session.showReply": "Show GPT reply",
+    "session.hideReply": "Hide GPT reply",
     "session.filter.thinking": "Thinking",
     "session.totalMessages": "{count} messages",
     "session.export": "Export",
@@ -1506,6 +1585,16 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     "hud.viewPrompt": "View",
     "hud.vaultKeyTitle": "Enter Vault Passphrase",
     "hud.unlock": "Unlock",
+    "sources.label": "Data source",
+    "sources.local": "Local",
+    "sources.mock": "Mock server {name}",
+    "sources.offline": "Disconnected",
+    "sources.profilesUnavailable": "SSH profiles unavailable",
+    "sources.readOnly": "Read-only",
+    "sources.unavailable": "Unable to load this source. Retry or switch sources.",
+    "sources.retry": "Retry",
+    "hud.labMode": "DEV · Test data",
+    "hud.labDescription": "Only synthetic Codex sessions are loaded. Terminals, external editors, transfers and update checks are disabled.",
     "hud.settingsSubtitle": "System & Local Adapter Configuration",
     "hud.aboutAndUpdate": "About & Updates",
     "hud.themeDualDesc": "Clean dark and light high-contrast precision themes.",
@@ -1555,7 +1644,7 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     "hud.sessionLoadFailed": "Could not load this session (it may have been deleted or moved). You can close this tab.",
     "hud.vaultWrongKey": "Wrong passphrase",
     "hud.ptyResizeHint": "Drag to resize the terminal · drag to the bottom to collapse · double-click to reset",
-    "hud.qqGroupLabel": "QQ group",
+    "hud.qqGroupLabel": "Upstream QQ group",
     "hud.updateVersionLine": "Current v{current} → latest v{latest}",
     "hud.codexProjectRootHint": "e.g. F:\\workspace; leave empty to show all Codex sessions",
     "hud.copyResumeFailed": "Could not get or copy the resume command",
