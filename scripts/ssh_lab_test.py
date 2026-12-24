@@ -440,7 +440,8 @@ class ProjectionTests(unittest.TestCase):
         import uuid
         tid = str(uuid.uuid4())
         with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
+            # Windows runners may supply TEMP through an 8.3 alias. Model a canonical remote home.
+            home = Path(tmp).resolve(strict=True)
             (home / "sessions").mkdir()
             path = home / "sessions" / ("rollout-" + tid + ".jsonl")
             raw = self.raw.replace(b'"id": "t"', json.dumps({"id":tid}).encode()[1:-1])
