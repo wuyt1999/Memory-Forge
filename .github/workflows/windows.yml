@@ -3,8 +3,35 @@ name: Windows CI and releases
 on:
   pull_request:
     branches: [main]
+    # Only skip non-packaged docs. License notices and bundled guides still need CI.
+    paths-ignore:
+      - '.gitignore'
+      - 'README*.md'
+      - 'CHANGELOG.md'
+      - 'CONTRIBUTING.md'
+      - 'SECURITY.md'
+      - 'AGENTS.md'
+      - 'docs/*.md'
+      - 'docs/*.png'
+      - 'docs/archive/*.md'
+      - 'docs/images/**'
+      - 'docs/badges/**'
+      - 'docs/mockups/**'
   push:
     branches: [main]
+    paths-ignore:
+      - '.gitignore'
+      - 'README*.md'
+      - 'CHANGELOG.md'
+      - 'CONTRIBUTING.md'
+      - 'SECURITY.md'
+      - 'AGENTS.md'
+      - 'docs/*.md'
+      - 'docs/*.png'
+      - 'docs/archive/*.md'
+      - 'docs/images/**'
+      - 'docs/badges/**'
+      - 'docs/mockups/**'
     tags: ['v*']
   workflow_dispatch:
     inputs:
