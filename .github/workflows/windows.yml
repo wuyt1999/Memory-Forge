@@ -109,7 +109,9 @@ jobs:
             if ($LASTEXITCODE) { throw "Cannot fetch $manifest" }
           }
       - name: Offline synthetic session and SSH regression suite
-        run: npm run lab:stage
+        env:
+          MF_RUNNER: ${{ runner.environment }}
+        run: ./tools/windows-regression.ps1
 
   verify:
     needs: build
