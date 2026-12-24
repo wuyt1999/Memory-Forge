@@ -2,7 +2,11 @@
 
 [工作流](../.github/workflows/windows.yml) · [运行记录](https://github.com/wuyt1999/Memory-Forge/actions/workflows/windows.yml)
 
-main 提交、合并请求以及手动留空 mirror_tag 都运行 Windows 合成会话回归与桌面打包。Linux 下载 windows-x64 工件，复核压缩包内文件、许可证、校验值并预览发布说明。工件保留 14 天。普通提交不会发布版本。
+向 main 推送或提交合并请求时，如果改动仅涉及 README、.gitignore、更新日志、贡献指南、安全说明、AGENTS.md 或工作流列出的普通文档和截图，GitHub 会跳过 Windows CI。混有代码、依赖、工作流或随包分发的文件时照常构建。手动运行和版本标签不受影响。
+
+跳过构建的提交没有自己的工件。如果直接在该提交上打正式标签，发布流程会完整构建，不会复用其他提交的产物。
+
+未被过滤的 main 推送、合并请求以及手动留空 mirror_tag 时，工作流会运行 Windows 合成会话回归与桌面打包。Linux 下载 windows-x64 工件，复核压缩包内文件、许可证、校验值并预览发布说明。工件保留 14 天。普通提交不会发布版本。
 
 ## 正式发布
 
