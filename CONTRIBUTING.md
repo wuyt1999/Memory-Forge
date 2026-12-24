@@ -39,6 +39,8 @@ npm run lab
 4. 检查 `git diff --cached` 和 `git diff --cached --check`。不要提交构建产物、真实数据、私钥、日志或内部环境说明。
 5. PR 描述写明动机、改动范围、复现步骤、已跑测试、未覆盖场景及回退办法。界面截图只用合成数据。安全问题请[私下报告](SECURITY.md)。
 
+维护者请参阅[云端构建与发布流程](docs/releases.md)。
+
 ## English quick start
 
 Use the Windows x64 prerequisites and PowerShell commands [above](#setup). Run `lab:init` once only. Verify the window says **Memory Forge Debug** and use synthetic data exclusively. Keep your change focused, include regression tests and list the checks you ran. Preserve upstream attribution and keep edition-specific choices separate from reusable fixes. Never include private history, credentials or binaries in a contribution.

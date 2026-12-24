@@ -1,0 +1,31 @@
+# Memory Forge 增强版云端发布
+
+[工作流](../.github/workflows/windows.yml) · [运行记录](https://github.com/wuyt1999/Memory-Forge/actions/workflows/windows.yml)
+
+main 提交、合并请求以及手动留空 mirror_tag 都运行 Windows 合成会话回归与桌面打包。Linux 下载 windows-x64 工件，复核压缩包内文件、许可证、校验值并预览发布说明。工件保留 14 天。普通提交不会发布版本。
+
+## 正式发布
+
+仓库的 Actions Secrets 需要配置有本仓库发布权限的 GITEE_TOKEN，仅同步步骤使用。GitHub 使用本次运行的内置令牌。发布前审查工作流和标签目标，限制标签写入权限。
+
+v1.0.0 是已发布版本，禁止重新发布或补传。下例使用未来版本 1.0.1。先更新增强版配置 src-tauri/tauri.personal.conf.json、相关打包脚本、测试和文档中的版本引用，补齐 CHANGELOG.md 对应章节。保留上游基础版本号。
+
+发布电脑只需要 Git、两个平台的 SSH 写权限、PowerShell 和 Python 3.11+。从公开 GitHub 仓库使用 SSH 克隆，保留 origin 或 github 指向该仓库，另加 gitee 指向对应的 Gitee SSH 地址。脚本会拒绝禁用推送或地址不符的远端。换电脑无需复制 Gitee 令牌。
+
+先将同一提交同步到双方 main，等待 CI 通过，在干净的 main 上执行预检。第二条命令仅在确认正式发布后执行。
+
+```powershell
+.\tools\publish.ps1 -Version 1.0.1 -DryRun
+.\tools\publish.ps1 -Version 1.0.1
+```
+
+预检不创建标签。正式执行先推送 Gitee，再推送 GitHub 触发构建。如果仅 Gitee 成功，保留本地附注标签，在相同提交上重试。GitHub 已存在标签时脚本停止，请检查原 Actions 运行。
+
+云端只接受与增强版版本对应、位于 main 历史且两端提交一致的稳定标签。测试与校验通过后创建 GitHub Release，下载同一份 ZIP 和 .zip.sha256 到同步任务，复核后上传至 Gitee 并下载比对。正式版未签名，请核对校验值。
+
+## 失败恢复
+
+- 编译或测试失败时不会运行发布任务。先查看失败步骤的日志，再修复原因。
+- GitHub 发布成功、Gitee 失败时，检查令牌、标签和网络。修复后进入 Actions，选择 **Windows CI and releases → Run workflow**，分支选择 main，输入原标签作为 `mirror_tag`。不需要重打标签或重新编译。
+- 若已有附件与 GitHub 校验值冲突，任务会停止。请先核实来源，避免强推、移动标签或覆盖已发布的文件。
+- 两个平台不能原子发布，Gitee 创建 Release 后，上传完成前可能只有部分附件。以任务成功和校验结果为准。

@@ -99,6 +99,9 @@ memory-forge.db
 /rollout-*.jsonl.zst
 /state_*.sqlite
 /thread_history_*.sqlite
+/release/packages/
+__pycache__/
+*.pyc
 /Memory Forge.exe
 /Memory-Forge-*-windows-x64.zip
 /Memory-Forge-*-windows-x64.zip.sha256

@@ -1,0 +1,190 @@
+name: Windows CI and releases
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      mirror_tag:
+        description: 'Existing GitHub release to copy to Gitee (vX.Y.Z). Leave blank to test and package only.'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: ${{ !inputs.mirror_tag }}
+    runs-on: windows-2022
+    timeout-minutes: 75
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Validate stable tag and main ancestry
+        if: github.ref_type == 'tag'
+        run: |
+          if ($env:GITHUB_REF_NAME -eq 'v1.0.0') { throw 'Protected historical release' }
+          python tools/release.py check-tag "$env:GITHUB_REF_NAME"
+          if ($LASTEXITCODE) { throw 'Version mismatch' }
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE) { throw 'Tag outside main history' }
+          python -m tools.gitee_release --check-tags "$env:GITHUB_REF_NAME"
+      - name: Install locked dependencies for isolated Windows builds
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE) { throw 'npm ci failed' }
+          rustup default stable-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Rust unavailable' }
+          foreach ($manifest in 'src-tauri/Cargo.toml', 'src-tauri/crates/ssh-transport/Cargo.toml') {
+            cargo fetch --locked --manifest-path $manifest
+            if ($LASTEXITCODE) { throw "Cannot fetch $manifest" }
+          }
+      - name: Check archive rules and release logic
+        run: |
+          python -B scripts/test_personal_package.py
+          if ($LASTEXITCODE) { throw 'Package tests failed' }
+          python -B -m unittest discover -s tests -v
+      - name: Check types and run UI tests with simulated sessions
+        run: |
+          npm run typecheck
+          if ($LASTEXITCODE) { throw 'Type check failed' }
+          npm run test:e2e
+      - name: Build enhanced desktop with embedded SSH worker and run isolated startup checks
+        run: npm run personal:package
+      - name: Verify Windows archive, licenses and checksum
+        run: python tools/release.py package
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-x64
+          path: release/packages/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  regression:
+    if: ${{ !inputs.mirror_tag }}
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Prepare locked Rust graphs and musl helper
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE) { throw 'npm ci failed' }
+          rustup default stable-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Rust unavailable' }
+          rustup target add x86_64-unknown-linux-musl
+          if ($LASTEXITCODE) { throw 'musl target unavailable' }
+          foreach ($lock in (git ls-files 'src-tauri/*Cargo.lock')) {
+            $manifest = $lock.Replace('Cargo.lock','Cargo.toml')
+            cargo fetch --locked --manifest-path $manifest
+            if ($LASTEXITCODE) { throw "Cannot fetch $manifest" }
+          }
+      - name: Offline synthetic session and SSH regression suite
+        run: npm run lab:stage
+
+  verify:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-x64
+          path: artifacts
+      - name: Rehearse release on Linux without publishing
+        run: |
+          tag="v$(jq -er '.version' src-tauri/tauri.personal.conf.json)"
+          python3 tools/release.py check-tag "$tag"
+          python3 tools/release.py verify "artifacts/$tag" "$tag"
+          python3 tools/release.py notes "$tag" >> "$GITHUB_STEP_SUMMARY"
+          (cd "artifacts/$tag" && sha256sum --check *.zip.sha256)
+
+  publish:
+    needs: [verify, regression]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'wuyt1999/Memory-Forge'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-x64
+          path: artifacts
+      - name: Verify artifacts and prepare release notes
+        run: |
+          python3 tools/release.py verify "artifacts/$GITHUB_REF_NAME" "$GITHUB_REF_NAME"
+          python3 tools/release.py notes "$GITHUB_REF_NAME" > notes.md
+      - name: Check matching tag commits
+        run: python3 -m tools.gitee_release --check-tags "$GITHUB_REF_NAME"
+      - name: Publish a new GitHub release without replacing existing files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "artifacts/$GITHUB_REF_NAME/"* \
+            --verify-tag --title "Memory Forge $GITHUB_REF_NAME" --notes-file notes.md
+
+  mirror:
+    needs: publish
+    if: >-
+      always() && !cancelled() && github.repository == 'wuyt1999/Memory-Forge' &&
+      (needs.publish.result == 'success' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mirror_tag != ''))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency: gitee-${{ inputs.mirror_tag || github.ref_name }}
+    env:
+      TAG: ${{ inputs.mirror_tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Download canonical public GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          [[ "$TAG" != v1.0.0 ]] || exit 1
+          gh release view "$TAG" --json isDraft,isPrerelease,body > metadata.json
+          jq -er 'select(.isDraft == false and .isPrerelease == false) | .body' metadata.json > notes.md
+          gh release download "$TAG" --dir assets
+          python3 tools/release.py verify assets "$TAG"
+      - name: Verify tags and copy attachments to Gitee
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: python3 -m tools.gitee_release "$TAG" assets notes.md
