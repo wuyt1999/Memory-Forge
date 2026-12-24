@@ -168,7 +168,7 @@ jobs:
       (needs.publish.result == 'success' ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mirror_tag != ''))
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 60
     concurrency: gitee-${{ inputs.mirror_tag || github.ref_name }}
     env:
       TAG: ${{ inputs.mirror_tag || github.ref_name }}
