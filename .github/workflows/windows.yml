@@ -17,8 +17,19 @@ permissions:
   contents: read
 
 jobs:
+  reuse:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/reuse.yml
+
   build:
-    if: ${{ !inputs.mirror_tag }}
+    needs: reuse
+    if: >-
+      always() && !cancelled() && !inputs.mirror_tag &&
+      (needs.reuse.result == 'skipped' ||
+       (needs.reuse.result == 'success' && !needs.reuse.outputs.asset_id))
     runs-on: windows-2022
     timeout-minutes: 75
     env:
@@ -88,7 +99,11 @@ jobs:
           compression-level: 0
 
   regression:
-    if: ${{ !inputs.mirror_tag }}
+    needs: reuse
+    if: >-
+      always() && !cancelled() && !inputs.mirror_tag &&
+      (needs.reuse.result == 'skipped' ||
+       (needs.reuse.result == 'success' && !needs.reuse.outputs.asset_id))
     runs-on: windows-2022
     timeout-minutes: 90
     env:
@@ -140,6 +155,7 @@ jobs:
 
   verify:
     needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -159,17 +175,33 @@ jobs:
           (cd "artifacts/$tag" && sha256sum --check *.zip.sha256)
 
   publish:
-    needs: [verify, regression]
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'wuyt1999/Memory-Forge'
+    needs: [reuse, verify, regression]
+    if: >-
+      always() && !cancelled() && github.event_name == 'push' && github.ref_type == 'tag' &&
+      github.repository == 'wuyt1999/Memory-Forge' && needs.reuse.result == 'success' &&
+      (needs.reuse.outputs.asset_id != '' || (needs.verify.result == 'success' && needs.regression.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - name: Download previously verified main package
+        if: needs.reuse.outputs.asset_id
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.reuse.outputs.source_run }}
+          artifact-ids: ${{ needs.reuse.outputs.asset_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: artifacts
+      - name: Download freshly built package
+        if: ${{ !needs.reuse.outputs.asset_id }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: windows-x64
           path: artifacts

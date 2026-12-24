@@ -1,0 +1,76 @@
+name: Verify reusable Windows package
+
+on:
+  workflow_call:
+    outputs:
+      source_run:
+        value: ${{ jobs.check.outputs.source_run }}
+      asset_id:
+        value: ${{ jobs.check.outputs.asset_id }}
+  workflow_dispatch:
+  workflow_run:
+    workflows: ['Windows CI and releases']
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  check:
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.head_sha == github.sha &&
+       github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    outputs:
+      source_run: ${{ steps.source.outputs.run }}
+      asset_id: ${{ steps.source.outputs.asset }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Enforce release tag, main ancestry and matching remote commits
+        if: github.ref_type == 'tag'
+        run: |
+          [[ "$GITHUB_REF_NAME" != v1.0.0 ]] || exit 1
+          python3 tools/release.py check-tag "$GITHUB_REF_NAME"
+          git merge-base --is-ancestor HEAD origin/main
+          python3 -m tools.gitee_release --check-tags "$GITHUB_REF_NAME"
+      - name: Find successful main CI for the exact checkout
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUIRED_JOBS: build verify regression
+        run: python3 -m tools.reuse
+      - name: Report a missed rehearsal
+        if: github.ref_type != 'tag' && !steps.source.outputs.asset
+        run: |
+          echo "::error::No matching verified artifact available for rehearsal"
+          exit 1
+      - name: Download by immutable ID and enforce archive digest
+        if: steps.source.outputs.asset
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.source.outputs.run }}
+          artifact-ids: ${{ steps.source.outputs.asset }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: artifacts
+      - name: Verify package contents and release notes
+        if: steps.source.outputs.asset
+        env:
+          TAG: ${{ steps.source.outputs.tag }}
+        run: |
+          python3 tools/release.py check-tag "$TAG"
+          python3 tools/release.py verify "artifacts/$TAG" "$TAG"
+          python3 tools/release.py notes "$TAG" >> "$GITHUB_STEP_SUMMARY"
+          echo "Verified $TAG for $(git rev-parse HEAD)"
