@@ -8,7 +8,7 @@
 
 ![Release v1.0.0](docs/badges/version.svg) ![Windows x64](docs/badges/platform.svg) [![License MIT](docs/badges/license.svg)](LICENSE)
 
-[GitHub](https://github.com/wuyt1999/memory-forge-rs) · [Gitee](https://gitee.com/wuyutian1999/memory-forge-rs) · [简体中文](README.md) · [User guide](docs/USER_GUIDE_EN.md) · [Changes](CHANGELOG.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+[GitHub](https://github.com/wuyt1999/Memory-Forge) · [Gitee](https://gitee.com/wuyt1999/Memory-Forge) · [简体中文](README.md) · [User guide](docs/USER_GUIDE_EN.md) · [Changes](CHANGELOG.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -18,8 +18,8 @@ Switch between your PC and Linux servers, find a conversation by project or titl
 
 | Source | Portable app | Optional checksum | Release history |
 |---|---|---|---|
-| GitHub | **[Download v1.0.0 ZIP](https://github.com/wuyt1999/memory-forge-rs/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip)** | [SHA-256](https://github.com/wuyt1999/memory-forge-rs/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip.sha256) | [All releases](https://github.com/wuyt1999/memory-forge-rs/releases) |
-| Gitee | **[Download v1.0.0 ZIP](https://gitee.com/wuyutian1999/memory-forge-rs/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip)** | [SHA-256](https://gitee.com/wuyutian1999/memory-forge-rs/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip.sha256) | [All releases](https://gitee.com/wuyutian1999/memory-forge-rs/releases) |
+| GitHub | **[Download v1.0.0 ZIP](https://github.com/wuyt1999/Memory-Forge/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip)** | [SHA-256](https://github.com/wuyt1999/Memory-Forge/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip.sha256) | [All releases](https://github.com/wuyt1999/Memory-Forge/releases) |
+| Gitee | **[Download v1.0.0 ZIP](https://gitee.com/wuyt1999/Memory-Forge/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip)** | [SHA-256](https://gitee.com/wuyt1999/Memory-Forge/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip.sha256) | [All releases](https://gitee.com/wuyt1999/Memory-Forge/releases) |
 
 Both sites provide identical files. Extract the ZIP into a new folder and run `Memory Forge.exe`. Close any previous version before upgrading. The automatically generated source archives do not include the executable.
 

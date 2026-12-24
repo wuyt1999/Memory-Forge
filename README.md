@@ -8,7 +8,7 @@
 
 ![Release v1.0.0](docs/badges/version.svg) ![Windows x64](docs/badges/platform.svg) [![License MIT](docs/badges/license.svg)](LICENSE)
 
-[GitHub](https://github.com/wuyt1999/memory-forge-rs) · [Gitee](https://gitee.com/wuyutian1999/memory-forge-rs) · [English](README_EN.md) · [使用教程](docs/USER_GUIDE.md) · [更新日志](CHANGELOG.md) · [数据安全](SECURITY.md) · [参与贡献](CONTRIBUTING.md)
+[GitHub](https://github.com/wuyt1999/Memory-Forge) · [Gitee](https://gitee.com/wuyt1999/Memory-Forge) · [English](README_EN.md) · [使用教程](docs/USER_GUIDE.md) · [更新日志](CHANGELOG.md) · [数据安全](SECURITY.md) · [参与贡献](CONTRIBUTING.md)
 
 </div>
 
@@ -18,8 +18,8 @@
 
 | 下载源 | 程序包 | 完整性校验（可选） | 版本记录 |
 |---|---|---|---|
-| Gitee | **[下载 v1.0.0 ZIP](https://gitee.com/wuyutian1999/memory-forge-rs/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip)** | [SHA-256](https://gitee.com/wuyutian1999/memory-forge-rs/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip.sha256) | [全部版本](https://gitee.com/wuyutian1999/memory-forge-rs/releases) |
-| GitHub | **[下载 v1.0.0 ZIP](https://github.com/wuyt1999/memory-forge-rs/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip)** | [SHA-256](https://github.com/wuyt1999/memory-forge-rs/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip.sha256) | [全部版本](https://github.com/wuyt1999/memory-forge-rs/releases) |
+| Gitee | **[下载 v1.0.0 ZIP](https://gitee.com/wuyt1999/Memory-Forge/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip)** | [SHA-256](https://gitee.com/wuyt1999/Memory-Forge/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip.sha256) | [全部版本](https://gitee.com/wuyt1999/Memory-Forge/releases) |
+| GitHub | **[下载 v1.0.0 ZIP](https://github.com/wuyt1999/Memory-Forge/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip)** | [SHA-256](https://github.com/wuyt1999/Memory-Forge/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip.sha256) | [全部版本](https://github.com/wuyt1999/Memory-Forge/releases) |
 
 两站提供相同的文件。国内用户可优先选择 Gitee。下载 ZIP 后解压到新目录，运行 `Memory Forge.exe`。升级前请先退出旧版。发行页自动生成的源码包不含可执行程序。
 
