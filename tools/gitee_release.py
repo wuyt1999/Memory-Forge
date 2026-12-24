@@ -1,4 +1,7 @@
 """Mirror verified public GitHub assets. Never delete or replace a remote file."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from threading import Event
 from http.client import IncompleteRead
 import json
 import os
@@ -14,6 +17,7 @@ from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from uuid import uuid4
 
+from tools.timings import Timeline, write_summary
 from tools.release import ROOT, PRODUCT, filenames, sha, verify
 
 
@@ -39,10 +43,11 @@ def transient(exc):
                             IncompleteRead, ssl.SSLEOFError, subprocess.TimeoutExpired))
 
 
-def retry(label, operation):
+def retry(label, operation, timeline=None):
     for attempt in range(len(RETRY_DELAYS) + 1):
         try:
-            return operation(attempt)
+            with timeline.stage(f"{label} · try {attempt+1}") if timeline else nullcontext():
+                return operation(attempt)
         except (OSError, IncompleteRead, subprocess.SubprocessError) as exc:
             if not transient(exc):
                 raise
@@ -53,7 +58,8 @@ def retry(label, operation):
                 raise TemporaryFailure(f"{label}: {reason}", minimum) from None
             delay = max(RETRY_DELAYS[attempt], minimum)
             print(f"{label}: {reason}. Retry {attempt + 1} in {delay}s", flush=True)
-            time.sleep(delay)
+            with timeline.stage("Wait for " + label) if timeline else nullcontext():
+                time.sleep(delay)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -110,8 +116,35 @@ class Gitee:
             return data
 
 
-def mirror(api, tag, commit, notes, directory):
-    verify(directory, tag)
+def parallel(names, operation, workers):
+    """Drain in-flight requests before recovery. Permanent errors take priority."""
+    if not names:
+        return
+    stop = Event()
+
+    def send(name):
+        if stop.is_set():
+            return
+        try:
+            operation(name)
+        except Exception:
+            stop.set()
+            raise
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(send, name) for name in names]
+    errors = [exc for f in futures if (exc := f.exception()) is not None]
+    for error in errors:
+        if not isinstance(error, TemporaryFailure):
+            raise error
+    if errors:
+        raise max(errors, key=lambda error: error.retry_after)
+
+
+def mirror(api, tag, commit, notes, directory, *, workers=3, timeline=None):
+    timeline = timeline or Timeline()
+    with timeline.stage("Check local files"):
+        verify(directory, tag)
 
     def ensure_release(_):
         # A lost POST response does not mean the write failed.
@@ -123,7 +156,7 @@ def mirror(api, tag, commit, notes, directory):
             raise ValueError("Unexpected Gitee release")
         return release
 
-    release = retry("Gitee release", ensure_release)
+    release = retry("Gitee release", ensure_release, timeline)
     path = f"/{int(release['id'])}/attach_files"
 
     def inventory(_=None):
@@ -133,31 +166,41 @@ def mirror(api, tag, commit, notes, directory):
             raise ValueError("Incomplete or ambiguous Gitee attachment list")
         return assets
 
-    assets = retry("Gitee attachments", inventory)
+    assets = retry("Gitee attachments", inventory, timeline)
 
-    def ensure_asset(name, first_lookup):
-        file = directory / name
-        # Never repeat a POST using cached state after a network failure.
-        known = assets if first_lookup else inventory()
-        asset = known.get(name)
-        if asset is None:
-            asset = api.request(path, file=file)
-        if asset["name"] != name:
-            raise ValueError("Unexpected attachment name")
-        return int(asset["id"])
-
-    # Validate existing files before filling gaps in a partial release.
-    for name in sorted(filenames(tag), key=lambda n: n not in assets):
-        asset_id = retry(name, lambda attempt: ensure_asset(name, attempt == 0))
+    def transfer(name):
         file = directory / name
         size = file.stat().st_size
+
+        def resolve(attempt):
+            # A lost response can mean the server already accepted the file.
+            known = inventory() if attempt else assets
+            asset = known.get(name)
+            if asset is None:
+                asset = api.request(path, file=file)
+            if asset["name"] != name:
+                raise ValueError("Unexpected attachment name")
+            return int(asset["id"])
+
+        if name in assets:
+            asset_id = int(assets[name]["id"])
+        else:
+            asset_id = retry(f"Upload {name} ({size} B)", resolve, timeline)
 
         def download(_):
             return api.download(f"{path}/{asset_id}/download", size)
 
-        if sha(retry("Download " + name, download)) != sha(file.read_bytes()):
-            raise ValueError(f"Gitee checksum mismatch: {name}. No assets overwritten.")
+        data = retry("Read back " + name, download, timeline)
+        with timeline.stage("SHA-256 " + name):
+            if sha(data) != sha(file.read_bytes()):
+                raise ValueError(f"Gitee checksum mismatch: {name}. No assets overwritten.")
         print("Verified", name, flush=True)
+
+    names = filenames(tag)
+    # Never start a new upload until every existing attachment passed verification.
+    with timeline.stage("Attachments including read-back"):
+        parallel([n for n in names if n in assets], transfer, workers)
+        parallel([n for n in names if n not in assets], transfer, workers)
 
 
 def checked_commit(tag):
@@ -171,8 +214,12 @@ def checked_commit(tag):
     return gitee, commit
 
 
-def main(tag, directory, notes_file):
-    verify(directory, tag)
+def main(tag, directory, notes_file, *, workers=3, timeline=None):
+    if not 1 <= workers <= 4:
+        raise ValueError("GITEE_UPLOAD_WORKERS must be 1 to 4")
+    timeline = timeline or Timeline()
+    with timeline.stage("Preflight"):
+        verify(directory, tag)
     token = os.environ.pop("GITEE_TOKEN", "")
     if not token:
         sys.exit("Configure GITEE_TOKEN and retry the mirror job.")
@@ -180,19 +227,21 @@ def main(tag, directory, notes_file):
     original = None
     for recovery in (False, True):
         try:
-            target = checked_commit(tag)
+            with timeline.stage("Check remote tags"):
+                target = checked_commit(tag)
             if original and original != target:
                 sys.exit("Release tag moved during recovery")
             original = target
             gitee, commit = target
-            mirror(Gitee(gitee, token), tag, commit, notes, directory)
+            mirror(Gitee(gitee, token), tag, commit, notes, directory, workers=workers, timeline=timeline)
             return
         except TemporaryFailure as exc:
             if recovery:
                 sys.exit(f"{exc}. Retry from main with mirror_tag={tag}")
             delay = max(RECOVERY_DELAY, exc.retry_after)
             print(f"{exc}. Rechecking release and resuming in {delay}s", flush=True)
-            time.sleep(delay)
+            with timeline.stage("Wait for recovery"):
+                time.sleep(delay)
 
 
 if __name__ == "__main__":
@@ -201,4 +250,9 @@ if __name__ == "__main__":
         if commit != subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip():
             sys.exit("Release tag moved since checkout")
     else:
-        main(sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]))
+        workers = int(os.environ.get("GITEE_UPLOAD_WORKERS") or "3")
+        timeline = Timeline()
+        try:
+            main(sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), workers=workers, timeline=timeline)
+        finally:
+            write_summary(timeline.report(workers))

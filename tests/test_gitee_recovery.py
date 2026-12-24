@@ -58,7 +58,7 @@ class RecoveryTests(unittest.TestCase):
 
     def sync(self):
         with patch.dict(g.os.environ, GITEE_TOKEN="fixture"):
-            g.main(self.tag, self.root, self.notes)
+            g.main(self.tag, self.root, self.notes, workers=1)
 
     def test_lost_responses_do_not_duplicate_release_or_upload(self):
         self.faults["created"] = [TimeoutError()]

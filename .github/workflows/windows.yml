@@ -245,5 +245,24 @@ jobs:
           python3 tools/release.py verify assets "$TAG"
       - name: Verify tags and copy attachments to Gitee
         env:
+          GITEE_UPLOAD_WORKERS: ${{ vars.GITEE_UPLOAD_WORKERS || '3' }}
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: python3 -m tools.gitee_release "$TAG" assets notes.md
+
+  timing:
+    needs: [reuse, build, regression, verify, publish, mirror]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Summarize job and step durations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m tools.timings

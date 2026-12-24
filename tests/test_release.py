@@ -29,7 +29,7 @@ class EditionTests(unittest.TestCase):
             api.request.side_effect = [None, {"id": 1, "tag_name": tag}, [],
                                        {"id": 1, "name": name}, {"id": 2, "name": sidecar}]
             api.download.side_effect = [(root/name).read_bytes(), (root/sidecar).read_bytes()]
-            mirror(api, tag, "commit", "notes", root)
+            mirror(api, tag, "commit", "notes", root, workers=1)
             self.assertEqual(api.request.call_args_list[1].kwargs["fields"]["name"], "Memory Forge " + tag)
             (root / name).write_bytes(b"corrupt")
             with self.assertRaises(ValueError):
