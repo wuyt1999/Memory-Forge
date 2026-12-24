@@ -57,7 +57,7 @@ class RecoveryTests(unittest.TestCase):
         return self.files[self.names[int(path.split("/")[-2])]]
 
     def sync(self):
-        with patch.dict(g.os.environ, GITEE_TOKEN="fixture"):
+        with patch.object(g.os, "environ", dict(GITEE_TOKEN="fixture")):
             g.main(self.tag, self.root, self.notes, workers=1)
 
     def test_lost_responses_do_not_duplicate_release_or_upload(self):

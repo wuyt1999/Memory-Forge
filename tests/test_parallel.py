@@ -76,7 +76,7 @@ class ParallelTests(unittest.TestCase):
             with (patch.object(g, "Gitee", return_value=Server()),
                   patch.object(g, "verify"), patch.object(g.time, "sleep"),
                   patch.object(g, "checked_commit", return_value=("sample/repo", "abc")),
-                  patch.dict(g.os.environ, GITEE_TOKEN="fixture-token")):
+                  patch.object(g.os, "environ", dict(GITEE_TOKEN="fixture-token"))):
                 g.main(tag, root, root / names[0], timeline=timeline)
         self.assertEqual(set(stored), set(names))
         self.assertEqual(attempts.count(names[0]), 1)

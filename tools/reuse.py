@@ -1,4 +1,4 @@
-"""Select one immutable artifact from successful CI on this exact main commit."""
+"""Select one immutable artifact from successful CI on matching main build inputs."""
 import json
 import os
 from pathlib import Path
@@ -12,14 +12,47 @@ def api(path):
     return json.loads(subprocess.check_output(["gh", "api", path], timeout=45))
 
 
-def select(repo, commit, required, get=api):
+# Kept in sync with both windows.yml path filters by test_reuse.py.
+DOCS = (
+    ".gitignore", "README*.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",
+    "AGENTS.md", "docs/*.md", "docs/*.png", "docs/archive/*.md",
+    "docs/images/**", "docs/badges/**", "docs/mockups/**",
+)
+
+
+def eligible_commits(commit, cwd=None):
+    """Newest first. Stop at the first parent transition that changed build inputs."""
+    history = subprocess.check_output(
+        ["git", "rev-list", "--first-parent", "--max-count=101", commit],
+        cwd=cwd, text=True, timeout=15,
+    ).splitlines()
+    if not history or history[0] != commit:
+        return [commit]
+    exclusions = [":(top,exclude,glob)" + pattern for pattern in DOCS]
+    for index, (child, parent) in enumerate(zip(history, history[1:])):
+        # Comparing each edge also rejects code changes later reverted, moves
+        # into a docs folder and merges that introduce non-documentation files.
+        result = subprocess.run(
+            ["git", "diff", "--quiet", "--no-renames", "--ignore-submodules=none",
+             parent, child, "--", ":/", *exclusions], cwd=cwd, timeout=10,
+        )
+        if result.returncode != 0:
+            return history[:index + 1]
+    return history
+
+
+def select(repo, commits, required, get=api):
     base = f"repos/{repo}/actions"
-    query = f"branch=main&event=push&status=success&head_sha={commit}"
+    rank = {sha: i for i, sha in enumerate(commits)}
+    query = "branch=main&event=push&status=success&per_page=100"
+    if len(commits) == 1:
+        query += f"&head_sha={commits[0]}"
     runs = get(f"{base}/workflows/windows.yml/runs?{query}")["workflow_runs"]
-    for run in runs:
+    # Rerunning an older job must not displace a closer qualifying build.
+    for run in sorted(runs, key=lambda r: rank.get(r["head_sha"], len(rank))):
         if not (run["status"] == "completed" and run["conclusion"] == "success"
                 and run["event"] == "push" and run["head_branch"] == "main"
-                and run["head_sha"] == commit and run["path"] == ".github/workflows/windows.yml"
+                and run["head_sha"] in rank and run["path"] == ".github/workflows/windows.yml"
                 and run["repository"]["full_name"] == repo
                 and (run.get("head_repository") or {}).get("full_name") == repo):
             continue
@@ -36,7 +69,7 @@ def select(repo, commit, required, get=api):
         if (asset["name"] == "windows-x64" and not asset["expired"]
                 and asset["size_in_bytes"] > 0
                 and re.fullmatch(r"sha256:[0-9a-f]{64}", asset.get("digest") or "")):
-            return run_id, int(asset["id"]), asset["digest"]
+            return run_id, int(asset["id"]), asset["digest"], run["head_sha"]
     return None
 
 
@@ -48,18 +81,25 @@ def main():
     if os.environ["GITHUB_REF_TYPE"] == "tag" and os.environ["GITHUB_REF_NAME"] != tag:
         raise SystemExit("Tag differs from the project version")
     try:
-        source = select(repo, commit, required)
+        commits = eligible_commits(commit)
+        trigger = os.environ.get("TRIGGER_SHA")
+        if trigger and trigger not in commits:
+            print("New build inputs on main. Skip the superseded CI rehearsal.")
+            with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
+                print("superseded=true", file=out)
+            return
+        source = select(repo, commits, required)
     except (subprocess.SubprocessError, json.JSONDecodeError):
         print("::warning::CI records unavailable, falling back to a full build")
         source = None
     if source is None:
         print(f"No verified artifact for {commit}. Full build required.")
         return
-    run_id, asset_id, digest = source
+    run_id, asset_id, digest, built = source
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
         print(f"run={run_id}\nasset={asset_id}\ntag={tag}", file=out)
     message = (f"Selected [main CI run {run_id}](https://github.com/{repo}/actions/runs/{run_id}) "
-               f"for `{commit}` · artifact `{asset_id}` · `{digest}`")
+               f"built from `{built}` for `{commit}` ({commits.index(built)} docs-only commits) · artifact `{asset_id}` · `{digest}`")
     print(message)
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
         print(message, file=summary)

@@ -25,7 +25,6 @@ jobs:
       (github.event_name == 'workflow_run' &&
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_repository.full_name == github.repository &&
-       github.event.workflow_run.head_sha == github.sha &&
        github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 6
@@ -44,14 +43,15 @@ jobs:
           python3 tools/release.py check-tag "$GITHUB_REF_NAME"
           git merge-base --is-ancestor HEAD origin/main
           python3 -m tools.gitee_release --check-tags "$GITHUB_REF_NAME"
-      - name: Find successful main CI for the exact checkout
+      - name: Find verified main CI with identical build inputs
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
+          TRIGGER_SHA: ${{ github.event.workflow_run.head_sha }}
           REQUIRED_JOBS: build verify regression
         run: python3 -m tools.reuse
       - name: Report a missed rehearsal
-        if: github.ref_type != 'tag' && !steps.source.outputs.asset
+        if: github.ref_type != 'tag' && !steps.source.outputs.asset && !steps.source.outputs.superseded
         run: |
           echo "::error::No matching verified artifact available for rehearsal"
           exit 1
