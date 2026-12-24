@@ -51,6 +51,16 @@ jobs:
           if ($LASTEXITCODE) { throw 'npm ci failed' }
           rustup default stable-x86_64-pc-windows-msvc
           if ($LASTEXITCODE) { throw 'Rust unavailable' }
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          workspaces: |
+            src-tauri -> target/personal-win64
+            src-tauri/crates/ssh-transport -> ../../target/ssh-distribution
+      - name: Fetch locked Rust dependencies
+        run: |
           foreach ($manifest in 'src-tauri/Cargo.toml', 'src-tauri/crates/ssh-transport/Cargo.toml') {
             cargo fetch --locked --manifest-path $manifest
             if ($LASTEXITCODE) { throw "Cannot fetch $manifest" }
@@ -103,6 +113,21 @@ jobs:
           if ($LASTEXITCODE) { throw 'Rust unavailable' }
           rustup target add x86_64-unknown-linux-musl
           if ($LASTEXITCODE) { throw 'musl target unavailable' }
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          workspaces: |
+            src-tauri
+            src-tauri/crates/helper-client
+            src-tauri/crates/helper-package
+            src-tauri/crates/remote-cache
+            src-tauri/crates/remote-helper
+            src-tauri/crates/remote-protocol
+            src-tauri/crates/ssh-transport
+      - name: Fetch locked Rust dependencies
+        run: |
           foreach ($lock in (git ls-files 'src-tauri/*Cargo.lock')) {
             $manifest = $lock.Replace('Cargo.lock','Cargo.toml')
             cargo fetch --locked --manifest-path $manifest
