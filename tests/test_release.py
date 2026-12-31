@@ -13,6 +13,20 @@ class EditionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 filenames(tag)
 
+    def test_workflow_isolates_downloads_from_repository_assets(self):
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/windows.yml"
+        job = workflow.read_text("utf8").split("\n  mirror:\n")[1].split("\n  timing:")[0]
+        commands = [line.strip().removeprefix("run: ") for line in job.splitlines()]
+        steps = [
+            'staging="$(mktemp -d "$RUNNER_TEMP/mf-mirror.XXXXXXXX")"',
+            'gh release download "$TAG" --dir "$staging"',
+            'python3 tools/release.py verify "$staging" "$TAG"',
+            'echo "MIRROR_ASSETS=$staging" >> "$GITHUB_ENV"',
+            'python3 -m tools.gitee_release "$TAG" "$MIRROR_ASSETS" notes.md',
+        ]
+        positions = [commands.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+
     def test_mirror_verifies_both_assets_and_refuses_corruption(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -25,6 +39,12 @@ class EditionTests(unittest.TestCase):
                     z.writestr(key, content)
                 z.writestr("SHA256SUMS", "".join(f"{sha(v)}  {k}\n" for k, v in data.items()))
             (root / sidecar).write_text(f"{sha((root/name).read_bytes())}  {name}\n", encoding="ascii")
+            # A checkout's assets/ directory is not a valid release directory.
+            demo = root / "demo.png"
+            demo.write_bytes(b"illustration")
+            with self.assertRaisesRegex(ValueError, "Unexpected release files"):
+                verify(root, tag)
+            demo.unlink()
             api = Mock()
             api.request.side_effect = [None, {"id": 1, "tag_name": tag}, [],
                                        {"id": 1, "name": name}, {"id": 2, "name": sidecar}]

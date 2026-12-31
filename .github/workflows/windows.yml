@@ -268,13 +268,16 @@ jobs:
           [[ "$TAG" != v1.0.0 ]] || exit 1
           gh release view "$TAG" --json isDraft,isPrerelease,body > metadata.json
           jq -er 'select(.isDraft == false and .isPrerelease == false) | .body' metadata.json > notes.md
-          gh release download "$TAG" --dir assets
-          python3 tools/release.py verify assets "$TAG"
+          # The checkout already has assets/demo.png. Keep the two-file check strict.
+          staging="$(mktemp -d "$RUNNER_TEMP/mf-mirror.XXXXXXXX")"
+          gh release download "$TAG" --dir "$staging"
+          python3 tools/release.py verify "$staging" "$TAG"
+          echo "MIRROR_ASSETS=$staging" >> "$GITHUB_ENV"
       - name: Verify tags and copy attachments to Gitee
         env:
           GITEE_UPLOAD_WORKERS: ${{ vars.GITEE_UPLOAD_WORKERS || '3' }}
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
-        run: python3 -m tools.gitee_release "$TAG" assets notes.md
+        run: python3 -m tools.gitee_release "$TAG" "$MIRROR_ASSETS" notes.md
 
   timing:
     needs: [reuse, build, regression, verify, publish, mirror]
