@@ -133,8 +133,7 @@ def smoke(root, archive):
     backup = data / "session-backups" / "example.bak"
     backup.parent.mkdir(exist_ok=True)
     backup.write_bytes(b"synthetic")
-    # This is the first package. Exercise side-by-side replacement and return
-    # using two copies, without claiming compatibility with a future schema.
+    # Same-build replacement only. Validate cross-version migration separately.
     newer = root / "upgrade"
     with ZipFile(archive) as z:
         z.extractall(newer)
@@ -161,7 +160,7 @@ def smoke(root, archive):
 
 def package(exe, worker):
     require(CONFIG["identifier"] == APP and CONFIG["productName"] == "Memory Forge"
-            and VERSION == "1.0.0", "Unexpected product identity")
+            and VERSION == "1.1.0", "Unexpected product identity")
     data = exe.read_bytes()
     peer = worker.read_bytes()
     validate_image(data)

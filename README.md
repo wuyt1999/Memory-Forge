@@ -6,7 +6,7 @@
 
 **非官方增强版 · 在 Windows 上管理本机和 Linux 服务器的 Codex 对话**
 
-![Release v1.0.0](docs/badges/version.svg) ![Windows x64](docs/badges/platform.svg) [![License MIT](docs/badges/license.svg)](LICENSE)
+![Release v1.1.0](docs/badges/version.svg) ![Windows x64](docs/badges/platform.svg) [![License MIT](docs/badges/license.svg)](LICENSE)
 
 [GitHub](https://github.com/wuyt1999/Memory-Forge) · [Gitee](https://gitee.com/wuyt1999/Memory-Forge) · [English](README_EN.md) · [使用教程](docs/USER_GUIDE.md) · [更新日志](CHANGELOG.md) · [数据安全](SECURITY.md) · [参与贡献](CONTRIBUTING.md)
 
@@ -18,12 +18,12 @@
 
 | 下载源 | 程序包 | 完整性校验（可选） | 版本记录 |
 |---|---|---|---|
-| Gitee | **[下载 v1.0.0 ZIP](https://gitee.com/wuyt1999/Memory-Forge/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip)** | [SHA-256](https://gitee.com/wuyt1999/Memory-Forge/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip.sha256) | [全部版本](https://gitee.com/wuyt1999/Memory-Forge/releases) |
-| GitHub | **[下载 v1.0.0 ZIP](https://github.com/wuyt1999/Memory-Forge/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip)** | [SHA-256](https://github.com/wuyt1999/Memory-Forge/releases/download/v1.0.0/Memory-Forge-v1.0.0-windows-x64.zip.sha256) | [全部版本](https://github.com/wuyt1999/Memory-Forge/releases) |
+| Gitee | **[下载 v1.1.0 ZIP](https://gitee.com/wuyt1999/Memory-Forge/releases/download/v1.1.0/Memory-Forge-v1.1.0-windows-x64.zip)** | [SHA-256](https://gitee.com/wuyt1999/Memory-Forge/releases/download/v1.1.0/Memory-Forge-v1.1.0-windows-x64.zip.sha256) | [全部版本](https://gitee.com/wuyt1999/Memory-Forge/releases) |
+| GitHub | **[下载 v1.1.0 ZIP](https://github.com/wuyt1999/Memory-Forge/releases/download/v1.1.0/Memory-Forge-v1.1.0-windows-x64.zip)** | [SHA-256](https://github.com/wuyt1999/Memory-Forge/releases/download/v1.1.0/Memory-Forge-v1.1.0-windows-x64.zip.sha256) | [全部版本](https://github.com/wuyt1999/Memory-Forge/releases) |
 
-两站提供相同的文件。国内用户可优先选择 Gitee。下载 ZIP 后解压到新目录，运行 `Memory Forge.exe`。升级前请先退出旧版。发行页自动生成的源码包不含可执行程序。
+两站提供相同的文件。国内用户可优先选择 Gitee。下载 ZIP 后解压到新目录，运行 `Memory Forge.exe`。升级前请先退出旧版并[备份数据](docs/USER_GUIDE.md#upgrade)。发行页自动生成的源码包不含可执行程序。
 
-本版本由 **Yutian** 独立维护，基于 **VoidCraft** 的 [Memory Forge v4.0.0-beta.1](https://github.com/voidcraft-dev/memory-forge-rs/tree/7b1f1d604e8c949fa6d8269e5eae6c1ff71059ce)。沿用原项目名称和图标。
+本版本由 **Yutian** 独立维护，基于 **VoidCraft** 的 [Memory Forge v4.0.0](https://github.com/voidcraft-dev/memory-forge-rs/tree/27af650586f317a2041db64fc261ed268dce8936)。沿用原项目名称和图标。
 
 ![按项目浏览远程 Codex 会话，展开其中一条回复](docs/images/sessions.png)
 
@@ -35,14 +35,14 @@
 |---|---|---|
 | 找对话 | 识别标题、项目目录，支持搜索 | 先读取标题和项目线索，按需打开正文，可跨页搜索 |
 | 读长对话 | 显示用户消息时间，可折叠 GPT 回复 | 默认从最新消息开始，可加载较早的消息 |
-| 读压缩记录 | `.jsonl.zst` 只读浏览和搜索 | 流式解压读取，原压缩文件保持不变 |
-| 修正普通记录 | 授权后编辑可写消息，通过修改记录复原 | 校验版本和占用，写入前备份，可恢复整份记录 |
+| 编辑普通和压缩记录 | 读取、搜索和修改 `.jsonl` 与 `.jsonl.zst` | 修改压缩记录还需服务器提供 `libzstd.so.1` |
+| 清理对话 | 批量擦除、整轮删除、修改记录与批次撤销 | 校验版本和占用，写入前备份，可恢复整份记录 |
 
-原版支持多个 AI 平台。这个增强版只开放 Codex，保留上游其他平台的源码。已归档的本机 Codex 记录只读。修改文件不会自动改写正在运行的模型上下文、已有回复或独立的长期记忆。
+原版支持多个 AI 平台。这个增强版只开放 Codex，保留上游其他平台的源码。已归档的本机 Codex 记录只读。长对话删轮时优先复用有效摘要。若需调用模型重建摘要，会先单独询问，可能产生费用。修改文件不会自动改写正在运行的模型上下文、已有回复或独立的长期记忆。
 
 ## 从哪里开始
 
-1. **只用本机**　首次启动选择包含 `sessions` 的 Codex 根目录，先点「授权只读访问」。确认目录正确后再决定是否允许修改。
+1. **只用本机**　首次使用会自动启用有效的默认 Codex 目录并允许编辑。只想浏览时，在设置中勾选「只读模式」并保存。
 2. **只用远程**　选择「仅使用 SSH」，从「管理远程服务器」添加服务器或导入本机 SSH 配置。核对主机和用户公钥指纹后连接。
 3. **第一次编辑**　先用无敏感内容的测试会话。确认左上角的数据源，双击可编辑消息，核对原文后保存。若写入结果不明，先核对文件与备份，避免重复提交。
 

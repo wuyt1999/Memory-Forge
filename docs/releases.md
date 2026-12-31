@@ -12,15 +12,15 @@
 
 仓库的 Actions Secrets 需要配置有本仓库发布权限的 GITEE_TOKEN，仅同步步骤使用。GitHub 使用本次运行的内置令牌。发布前审查工作流和标签目标，限制标签写入权限。
 
-v1.0.0 是已发布版本，禁止重新发布或补传。下例使用未来版本 1.0.1。先更新增强版配置 src-tauri/tauri.personal.conf.json、相关打包脚本、测试和文档中的版本引用，补齐 CHANGELOG.md 对应章节。保留上游基础版本号。
+v1.0.0 是已发布版本，禁止重新发布或补传。下例使用候选版本 1.1.0。先更新增强版配置 src-tauri/tauri.personal.conf.json、相关打包脚本、测试和文档中的版本引用，补齐 CHANGELOG.md 对应章节。保留上游基础版本号。
 
 发布电脑只需要 Git、两个平台的 SSH 写权限、PowerShell 和 Python 3.11+。从公开 GitHub 仓库使用 SSH 克隆，保留 origin 或 github 指向该仓库，另加 gitee 指向对应的 Gitee SSH 地址。脚本会拒绝禁用推送或地址不符的远端。换电脑无需复制 Gitee 令牌。
 
 先将同一提交同步到双方 main，等待 CI 通过，在干净的 main 上执行预检。第二条命令仅在确认正式发布后执行。
 
 ```powershell
-.\tools\publish.ps1 -Version 1.0.1 -DryRun
-.\tools\publish.ps1 -Version 1.0.1
+.\tools\publish.ps1 -Version 1.1.0 -DryRun
+.\tools\publish.ps1 -Version 1.1.0
 ```
 
 预检不创建标签。正式执行先推送 Gitee，再推送 GitHub 触发构建。如果仅 Gitee 成功，保留本地附注标签，在相同提交上重试。GitHub 已存在标签时脚本停止，请检查原 Actions 运行。

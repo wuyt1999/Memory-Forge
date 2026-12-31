@@ -2,6 +2,18 @@
 
 本页记录 Yutian 维护的非官方增强版。增强版独立编号，源自 VoidCraft 的 [Memory Forge v4.0.0-beta.1](https://github.com/voidcraft-dev/memory-forge-rs/tree/7b1f1d604e8c949fa6d8269e5eae6c1ff71059ce)。
 
+## v1.1.0 · Windows x64
+
+- 同步上游 v4.0.0。支持本机和 SSH 普通、Zstd 会话的单条修改、批量擦除、整轮删除及备份恢复。
+- 增加时序频谱双向高亮、执行过程折叠和批次撤销。改进空闲会话占用处理、历史数据库同步和长对话摘要保护。
+- 连续删除末尾轮次时优先保留可复用的旧摘要。确需调用模型重建时，须单次确认，可能产生费用。
+- 升级前请退出应用并备份应用数据及需要保留的会话。回退请使用原版本和对应数据快照，详见使用指南。
+
+- Based on upstream v4.0.0. Edit, clear in batches, remove complete turns and restore backups for local and SSH sessions, including Zstd files.
+- Linked timeline highlights, collapsible execution details, batch undo and safer synchronization for busy or long sessions.
+- Tail deletion reuses a valid earlier summary when possible. Model-assisted rebuilding requires explicit consent and may incur charges.
+- Back up app data and sessions before upgrading. To roll back, use the previous build and its matching data snapshot. See the user guide.
+
 ## v1.0.0 · 首个正式版本 / First stable version
 
 - 在 Windows x64 上按项目管理本机及多台 Linux 服务器的 Codex 对话，支持 SSH 按需读取、跨页搜索和只读浏览压缩记录。

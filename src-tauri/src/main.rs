@@ -686,7 +686,7 @@ fn main() {
                 let view = settings::bootstrap(app.handle(), state.inner())?;
                 assert!(view.live_ssh && !view.simulations && view.sources.len() == 1);
                 assert!(view.settings.codex_home.is_none() && !view.sources[0].can_edit);
-                assert_eq!(view.version, "1.0.0");
+                assert_eq!(view.version, "1.1.0");
                 // Normal event-loop exit. Packaging also checks bootstrap output on disk.
                 app.handle().exit(0);
             }

@@ -9,8 +9,8 @@ from personal_package import ARCHIVE_NAME, FILES, REPO, VERSION, check_notices, 
 
 class PackageTests(unittest.TestCase):
     def test_release_version(self):
-        self.assertEqual(VERSION, "1.0.0")
-        self.assertEqual(ARCHIVE_NAME, "Memory-Forge-v1.0.0-windows-x64.zip")
+        self.assertEqual(VERSION, "1.1.0")
+        self.assertEqual(ARCHIVE_NAME, "Memory-Forge-v1.1.0-windows-x64.zip")
         self.assertIn(f"Memory Forge v{VERSION}", (REPO / "docs/development/PERSONAL-WINDOWS.md").read_text("utf8"))
         data = (REPO / "THIRD_PARTY_NOTICES.txt").read_bytes()
         with self.assertRaises(RuntimeError):

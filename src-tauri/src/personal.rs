@@ -101,7 +101,7 @@ pub fn startup_check() -> bool {
 pub fn verify(config: &tauri::Config) -> Result<(), String> {
     if config.identifier != "io.yutian.memoryforge"
         || config.product_name.as_deref() != Some("Memory Forge")
-        || config.version.as_deref() != Some("1.0.0")
+        || config.version.as_deref() != Some("1.1.0")
         || config.build.dev_url.is_some()
     {
         return Err("Invalid personal identity or UI".into());
@@ -443,7 +443,7 @@ mod tests {
         let context: tauri::Context<tauri::Wry> = tauri::generate_context!();
         let config = context.config();
         verify(config).unwrap();
-        assert_eq!(context.package_info().version.to_string(), "1.0.0");
+        assert_eq!(context.package_info().version.to_string(), "1.1.0");
         assert!(context.assets().get(&"index.html".into()).is_some());
         for id in [
             "com.voidcraft.memoryforge",

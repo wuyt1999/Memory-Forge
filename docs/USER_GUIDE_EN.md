@@ -8,13 +8,19 @@ This guide covers the unofficial Windows x64 edition. The Chinese screenshots us
 
 ## 1. Choose a source
 
-For v1.0.0 on Windows x64, compare the SHA-256 of `Memory-Forge-v1.0.0-windows-x64.zip` with the digest from a trusted source. Extract it to a new directory and start `Memory Forge.exe`. Keep the previous installation separate. Check the edition label in About. Windows needs WebView2 Runtime.
+For v1.1.0 on Windows x64, compare the SHA-256 of `Memory-Forge-v1.1.0-windows-x64.zip` with the digest from a trusted source. Extract it to a new directory and start `Memory Forge.exe`. Keep the previous installation separate. Check the edition label in About. Windows needs WebView2 Runtime.
 
-![First launch with local access unchecked](images/welcome.png)
+On first use the app enables local editing if the default Codex root passes validation. Existing preferences take priority. SSH remains available if the folder is missing.
 
-- **Local browsing** — Select a local, absolute Codex root such as `C:\Demo\.codex` containing `sessions`, then choose **Allow read-only access**. Do not select the sessions subdirectory. Links and reparse points in the path are rejected.
-- **Local editing** — Verify the path, enable edits and choose **Allow reading and editing**. Changing the folder resets the write option.
-- **SSH only** — Skip access to local Codex sessions. You can revisit the choice in Settings.
+In Settings, verify the local absolute path containing `sessions`, such as `C:\Demo\.codex`. Links and reparse points are rejected. For browsing only, check **Read-only mode** before selecting **Save local settings**. You can also choose **SSH only**.
+
+<a id="upgrade"></a>
+
+### Upgrade and rollback
+
+Close the app. Keep the previous ZIP and a complete copy of `%APPDATA%\io.yutian.memoryforge`. Separately back up the local and remote Codex sessions and databases you need while no tasks are writing. Extract the new version separately. First startup migrates legacy compressed session keys. Check your preferences and edit history.
+
+To roll back, close the new app, save its data separately and restore the complete pre-upgrade app folder before starting the old executable. Never mix database files. This does not undo changes to recordings or merge later history.
 
 ### Connect a Linux server
 
@@ -58,7 +64,7 @@ Choose another verified server in the top-left source selector to disconnect the
 - Search titles, project names or IDs first. To scan bodies, enable the message-content option and choose **Search all sessions**. This reads more data over SSH. Results may be incomplete if some records could not be checked.
 - Remote conversations open at the latest messages by default. Scroll to load more or jump to the beginning or end.
 - Toggle an individual reply or turn off **Collapse GPT replies by default** in Settings. Disable **Hide untitled remote sessions** to reveal entries by ID or filename. Refresh if the title index is unavailable. Hiding never deletes a session.
-- Reading `.jsonl.zst` decompresses data without rewriting the source. Compressed records and native local Codex archives are read-only. File compression is separate from model context compaction.
+- Reading `.jsonl.zst` decompresses data without rewriting the source. Saves recompress the file. Remote compressed writes require `libzstd.so.1`. Local Codex archives remain read-only. File compression is separate from model context compaction.
 
 <a id="edit"></a>
 
@@ -73,17 +79,23 @@ Use a disposable thread for your first test. **Local and remote edits change the
 
 ![Compare original and edited text](images/editing.png)
 
-The read-only indicator describes the browsing channel. Eligible remote messages have a separate guarded write path. Opening the editor or backup panel can trigger a brief occupancy check. Saving does not regenerate replies, change separate memories or rewrite a previously compacted model summary.
+### Clearing text or removing turns
+
+Expand execution details to inspect progress, reasoning and tool entries. Message highlights follow the timeline in both directions. Drag to select a range and review it before clearing. Clearing leaves the event structure and may leave empty messages or summaries.
+
+Turn management removes the selected questions, replies, tool calls and change records. Select up to 64 turns and keep at least one. Disabled rows cannot be removed safely. This cannot undo file changes or erase later references, independent memories or backups.
+
+Review any affected summaries. Removing a continuous tail can reuse an earlier valid summary. If rebuilding needs a model, you must explicitly allow token usage for that operation. Retained messages and tool outputs may be sent to the provider configured on the session host. Failed attempts may incur charges. Cancel if you do not consent.
 
 ### If Codex holds the file
 
-Leaving a conversation may not release the file. Avoid killing processes or moving the recording. **Temporarily archive and save** is limited to eligible, idle remote sessions and non-empty edits. It requires a compatible Codex host and Python `websocket-client`. Pinned, child or parent sessions with registered children, and sessions whose state cannot be verified, may be refused.
+Wait for tasks to finish. Leaving the thread may not release its file. Only eligible idle plain sessions support temporary archiving and immediate restoration on compatible Codex hosts. SSH also requires Python `websocket-client`. Busy compressed files, pinned or related threads and uncertain states may block writes.
 
-The button authorizes a single archive and unarchive cycle followed by a stability wait and renewed checks. Allow about a minute. The list order may change. Stay connected, leave the target closed in Codex and do not retry while the operation runs. Ctrl+S cannot trigger archiving.
+Keep the connection open during revalidation. The list order can change. Closing the progress dialog does not cancel remote writes. Wait for a receipt before reopening the conversation. Avoid killing processes or retrying blindly.
 
 ### Recovery
 
-For local changes, open edit history and restore the affected message. Clearing history does not undo the edit.
+For local changes, open edit history and restore the affected message. Batch edits are undone and redone together. Clearing history does not undo the edit.
 
 For remote sessions, select **Restore backup** in the conversation header. Check the target, backup time and number. **Back up and restore** replaces the **entire session** after backing up the current version. Consider newer messages before restoring. **Back up and clear** clears one message’s contents.
 
@@ -100,6 +112,6 @@ If the result is unknown, stop writing. Refresh or reconnect, then check the ses
 | Config import fails | Use a regular UTF-8 file with no linked path components. Check for unsupported directives. |
 | Missing key or host | Check the sidecar key or Agent identity and the host and port in known_hosts. Verify the fingerprint independently. |
 | Session changed | Refresh the list and reopen the record. Compare the current contents before reapplying changes. |
-| Readable but not editable | Check compression, archive status, local authorization, ownership, Python and filesystem support. Do not loosen permissions for everyone. |
+| Readable but not editable | Check the compression library, archive status, read-only settings, ownership, Python and filesystem support. Do not loosen permissions for everyone. |
 | Codex still gives an old answer | File contents, UI state and model context can differ. Check the text and explicitly restate the correction in your next turn. |
 | Upgrade or removal | Back up settings and recordings first. Extract a new version separately. Removing program files neither erases stored data nor undoes edits. See [data handling](../SECURITY.md). |
