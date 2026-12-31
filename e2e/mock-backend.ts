@@ -3,6 +3,7 @@ import type { Page } from "@playwright/test";
 const NOW = Date.UTC(2026, 10, 22, 8, 0, 0);
 
 type MockSession = {
+  empty?: boolean;
   sourceLabel?: string;
   platform: string;
   sessionKey: string;
@@ -39,6 +40,8 @@ type MockDetail = {
 };
 
 export type MockSeed = {
+  replayBytes?: number;
+  localProbe?: { state: string; token?: string; reason?: string };
   codexMetadata?: Record<string, unknown>;
   sourceSeeds?: Record<string, MockSeed>;
   offline?: boolean;
@@ -168,6 +171,7 @@ export function buildSeed(overrides: Partial<MockSeed> = {}): MockSeed {
     launchOnStartup: false,
     reduceMotion: true,
     foldCodexReplies: true,
+    hideEmptySessions: true,
     hideUntitledRemote: true,
     claudeHome: null,
     codexHome: null,
@@ -293,19 +297,23 @@ function mockBackendScript(seed: MockSeed) {
       }),
       dashboard_summary: () => store.dashboard,
       list_editor_targets: () => [],
+      codex_export_copy: () => null,
       session_list: async (args) => {
         if (store.offline) {
           throw new Error("Mock connection lost");
         }
         const query = typeof args.query === "string" ? args.query.toLowerCase() : "";
-        const list = (store.sessions[String(args.platform)] ?? [])
-          .filter((s) => Boolean(store.archived[keyOf(s.platform, s.sessionKey)]) === Boolean(args.showArchived))
-          .filter((s) => !query || `${s.displayTitle} ${s.preview}`.toLowerCase().includes(query));
+        const visible = (store.sessions[String(args.platform)] ?? [])
+          .filter((s) => Boolean(store.archived[keyOf(s.platform, s.sessionKey)]) === Boolean(args.showArchived));
+        const hide = (store.snapshot.settings as Record<string, unknown>).hideEmptySessions && !args.showArchived;
+        const kept = visible.filter(s => !(hide && s.empty) || s.aliasTitle || store.favorites[keyOf(s.platform, s.sessionKey)]);
+        const list = kept.filter((s) => !query || `${s.displayTitle} ${s.preview}`.toLowerCase().includes(query));
         const offset = Number(args.offset ?? 0);
         const limit = Number(args.limit ?? 60);
         return {
           codexMetadata: args.platform === "codex" ? store.codexMetadata : undefined,
           total: list.length,
+          hiddenEmpty: visible.length - kept.length,
           items: list.slice(offset, offset + limit).map((s) => ({
             ...s,
             favorite: Boolean(store.favorites[keyOf(s.platform, s.sessionKey)]),
@@ -329,6 +337,7 @@ function mockBackendScript(seed: MockSeed) {
         return result;
       },
       session_edit_log: (args) => clone(store.editLogs[keyOf(args.platform, args.sessionKey)] ?? []),
+      session_local_probe: () => clone(store.localProbe ?? { state: "free" }),
       session_edit_message: async (args) => {
         if (store.editDelayMs) {
           await wait(store.editDelayMs);
@@ -340,11 +349,42 @@ function mockBackendScript(seed: MockSeed) {
         const target = findBlock(args, args.messageId);
         const oldContent = target.content;
         target.content = String(args.content);
+        if (target.sourceMeta.compressed) {
+          target.editTarget = target.editTarget.replace("a".repeat(64), "b".repeat(64));
+        }
         pushLog(args, target.editTarget, oldContent, target.content);
+        return null;
+      },
+      session_export_selection: () => true,
+      session_turn_plan: () => ({
+        digest: "c".repeat(64),
+        turns: [
+          { prompt: "Earlier", hashes: [], time: "", count: 6, blocked: !data.replayBytes,
+            compacted: !!data.replayBytes, replay: data.replayBytes, window: 10000, summaries: 2, load: 100 },
+          { prompt: "Question for Codex job 0", time: "", count: 8, blocked: false,
+            hashes: ["156298afaf19e30e7856b8fc796031dcf382fcc7101e216f2029494d2889eaf3", "45c4f7437e11a1d1cffd30f02970ffb7f30b4a9829238ef95c69893b2437d875"] },
+          { prompt: "", hashes: [], time: "", count: 9, blocked: false },
+        ],
+      }),
+      session_delete_turns: (args) => {
+        pushLog(args, `${args.sessionKey}::turns:${"a".repeat(64)}`, "2 turns", "Removed");
         return null;
       },
       session_erase_messages: (args) => {
         const targets = args.targets as Array<{ editTarget: string }>;
+        const packed = targets[0].editTarget.includes("::zst:");
+        if (packed || targets[0].editTarget.startsWith(args.sessionKey + "::") && args.platform === "codex") {
+          const blocks = targets.map((item) => findBlock(args, item.editTarget));
+          const prefix = packed ? targets[0].editTarget.split("::").slice(0, 2).join("::") : String(args.sessionKey);
+          const rows = blocks.map((b) => [b.editTarget.slice(prefix.length + 2), b.content]);
+          const key = packed ? prefix + "::batch" : prefix + "::jsonl:" + "b".repeat(64) + "::batch";
+          pushLog(args, key, JSON.stringify(rows), "");
+          for (const b of blocks) {
+            b.content = "";
+            b.editable = false;
+          }
+          return { erased: targets.length, total: targets.length, error: null };
+        }
         for (const item of targets) {
           const target = findBlock(args, item.editTarget);
           pushLog(args, target.editTarget, target.content, "");
@@ -356,6 +396,14 @@ function mockBackendScript(seed: MockSeed) {
         const logs = store.editLogs[keyOf(args.platform, args.sessionKey)] ?? [];
         const entry = logs.find((log) => log.id === args.editLogId);
         if (!entry) throw new Error("edit log not found");
+        if (entry.editTarget.endsWith("::batch")) {
+          for (const [pos, text] of JSON.parse(entry.oldContent)) {
+            const block = findBlock(args, entry.editTarget.replace(/::jsonl:[0-9a-f]{64}::batch$/, "::batch").slice(0, -5) + pos);
+            block.content = text;
+            block.editable = true;
+          }
+          return null;
+        }
         const target = findBlock(args, entry.editTarget);
         pushLog(args, target.editTarget, target.content, String(entry.oldContent));
         target.content = String(entry.oldContent);
@@ -383,6 +431,16 @@ function mockBackendScript(seed: MockSeed) {
 
   const calls: MockCall[] = [];
   const local = backend(seed);
+  if (seed.snapshot.devLocal) {
+    local.handlers.personal_access = ({ home, writable }) => {
+      local.store.snapshot.devLocal = {
+        configured: true, suggested: "X:/device", home, writable, available: Boolean(home),
+      };
+      const sources = local.store.snapshot.sources as Record<string, unknown>[];
+      const device = sources.find((entry) => entry.id === "dev-local");
+      Object.assign(device ?? {}, { canBrowse: Boolean(home), canEdit: writable });
+    };
+  }
   if (seed.snapshot.personal) {
     local.handlers.personal_access = ({ home, writable }) => {
       local.store.snapshot.personal = {

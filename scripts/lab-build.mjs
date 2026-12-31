@@ -163,7 +163,7 @@ export async function checkCandidate(initialize, personal = false) {
     run("cargo", [
       "test", "--locked", "--offline", "--manifest-path", "src-tauri/Cargo.toml",
       "--features", personal ? "personal" : "ssh-live",
-      "--target-dir", "src-tauri/target/ssh-lab", personal ? "personal_" : "candidate_",
+      "--target-dir", "src-tauri/target/ssh-lab", ...(personal ? ["--", "personal_", "local_release::tests"] : ["candidate_"]),
     ], { env: {
       ...process.env, MF_SSH_WORKER: worker, MF_CANDIDATE_ROOT: root,
       MF_TEST_NODE: process.execPath, TAURI_CONFIG: JSON.stringify(config),

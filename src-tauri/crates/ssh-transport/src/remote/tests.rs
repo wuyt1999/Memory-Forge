@@ -399,9 +399,23 @@ async fn compressed_and_plain_windows_keep_independent_search_state() {
         .unwrap();
     assert!(!more);
     assert_eq!(packed.blocks[0].content, "compressed");
+    #[cfg(windows)]
+    {
+        // Search results cannot confer write access. Opening the corresponding
+        // timeline registers only the messages actually returned to that view.
+        assert_eq!(inv.displayed.as_ref().unwrap().0, *key);
+    }
     let (last, more) = inv.window(key, 1, false).await.unwrap();
     assert!(!more);
     assert_eq!(last.blocks.last().unwrap().content, "last");
+    #[cfg(windows)]
+    {
+        let packed_key = &page.items[0].session_key;
+        inv.window(packed_key, 0, false).await.unwrap();
+        let (shown, ids) = inv.displayed.as_ref().unwrap();
+        assert_eq!(shown, packed_key);
+        assert!(ids.contains(&inspection::signature("user", "compressed")));
+    }
     assert!(matches!(
         inv.window(key, 1, false).await,
         Err(Error::Changed)

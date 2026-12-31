@@ -251,7 +251,7 @@ impl Inventory {
             self.cursors[slot] = Some(cursor);
         }
         #[cfg(windows)]
-        if !search && !self.files[index].path.ends_with(".zst") {
+        if !search {
             let ids = result
                 .0
                 .blocks

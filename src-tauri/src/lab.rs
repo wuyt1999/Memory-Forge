@@ -76,11 +76,12 @@ impl Profile {
     }
 }
 
-// Virtual key only. The packed reader supplies synthetic bytes without opening a file.
+// Stable virtual key for both the embedded preview and its private editable copy.
+const PACKED_FILE: &str = "observatory.jsonl.zst";
 pub(crate) const PACKED_SAMPLE: &str = "mf-lab:observatory.jsonl.zst";
 const FILES: [&str; 2] = ["garden.jsonl", "library.jsonl"];
 const INVALID: &str =
-    "Invalid lab fixtures. Expected only the two synthetic sessions from npm run lab:init";
+    "Invalid lab fixtures. Expected the two lab:init sessions and optional synthetic Zstd fixture";
 
 #[derive(Clone, Debug)]
 pub struct Lab {
@@ -144,6 +145,7 @@ impl Lab {
             mock_info: None,
         };
         lab.validate()?;
+        lab.seed_packed()?;
         Ok(Some(lab))
     }
 
@@ -195,7 +197,7 @@ impl Lab {
     }
 
     pub fn key(&self, path: &Path) -> String {
-        if self.mock_info.is_none() && path == Path::new(PACKED_SAMPLE) {
+        if self.mock_info.is_none() && (path == Path::new(PACKED_SAMPLE) || path == self.packed_path()) {
             return PACKED_SAMPLE.into();
         }
         if self.mock_info.is_some() {
@@ -218,6 +220,7 @@ impl Lab {
             reduce_motion: saved.reduce_motion,
             fold_codex_replies: saved.fold_codex_replies,
             hide_untitled_remote: saved.hide_untitled_remote,
+            hide_empty_sessions: saved.hide_empty_sessions,
             close_to_tray_on_close: false,
             visible_platforms: vec!["codex".into()],
             navigation_items: Some(vec!["codex".into()]),
@@ -226,14 +229,35 @@ impl Lab {
         }
     }
 
+    fn packed_path(&self) -> PathBuf {
+        self.home.join("sessions").join(PACKED_FILE)
+    }
+
+    fn seed_packed(&self) -> Result<(), String> {
+        use std::io::Write;
+        self.validate()?;
+        let path = self.packed_path();
+        if self.mock_info.is_none() && !path.try_exists().map_err(|_| INVALID)? {
+            let raw = include_bytes!("platforms/codex/observatory.jsonl");
+            let packed = zstd::stream::encode_all(&raw[..], 3).map_err(|e| e.to_string())?;
+            let mut file = fs::File::create_new(path).map_err(|e| e.to_string())?;
+            file.write_all(&packed).and_then(|_| file.sync_all()).map_err(|e| e.to_string())?;
+        }
+        self.validate()
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.mock_info.is_some() {
             plain_metadata(self.home.parent().ok_or(INVALID)?)?;
         }
         let sessions = self.home.join("sessions");
         check_directory(&self.home, &["sessions"])?;
-        check_directory(&sessions, &FILES)?;
-        for name in FILES {
+        let mut names = FILES.to_vec();
+        if self.mock_info.is_none() && self.packed_path().symlink_metadata().is_ok() {
+            names.push(PACKED_FILE);
+        }
+        check_directory(&sessions, &names)?;
+        for name in names {
             let path = sessions.join(name);
             let meta = plain_metadata(&path)?;
             if !meta.is_file() || meta.len() == 0 {
@@ -250,7 +274,7 @@ impl Lab {
             .map(|name| self.home.join("sessions").join(name))
             .collect();
         if self.mock_info.is_none() {
-            files.push(PathBuf::from(PACKED_SAMPLE));
+            files.push(if self.packed_path().exists() { self.packed_path() } else { PathBuf::from(PACKED_SAMPLE) });
         }
         files
     }
@@ -352,7 +376,8 @@ pub fn check_target(settings: &AppSettings, key: &str, target: &str) -> Result<(
 
 fn allowed(command: &str) -> bool {
     match command {
-        "personal_access" => return cfg!(feature = "personal"),
+        "session_local_probe" => return cfg!(all(windows, any(feature = "ssh-lab", feature = "personal"))),
+        "personal_access" => return cfg!(any(feature = "personal", feature = "ssh-lab")),
         "ssh_lab_remote" | "ssh_direct_profiles" | "ssh_live_trust" | "ssh_personal_config" => {
             return live_ssh(true);
         }
@@ -369,11 +394,15 @@ fn allowed(command: &str) -> bool {
             | "dashboard_summary"
             | "session_list"
             | "session_detail"
+            | "codex_export_copy"
+            | "session_export_selection"
             | "session_set_alias"
             | "session_toggle_flag"
             | "session_batch_set_flag"
             | "session_edit_message"
             | "session_erase_messages"
+            | "session_turn_plan"
+            | "session_delete_turns"
             | "session_edit_log"
             | "session_delete_edit_log"
             | "session_clear_edit_logs"

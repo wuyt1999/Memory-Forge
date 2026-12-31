@@ -627,6 +627,61 @@ pub struct EditLog {
 
 // ─── Init ───
 
+// Database files are already per source. Restrict migration to absolute Codex
+// keys, never opaque lab/SSH identifiers. Keep the original alias and flag rows
+// for rollback. A colliding logical alias wins, flags are unioned. History
+// keeps its physical edit target so a stale undo cannot edit a different file.
+fn migrate_codex_keys(conn: &Connection) -> SqlResult<()> {
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='codex_key_backup_v11')",
+        [], |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE codex_key_backup_v11 (
+            kind TEXT NOT NULL, original_id INTEGER NOT NULL, original_key TEXT NOT NULL,
+            value TEXT, created_at TEXT, updated_at TEXT, PRIMARY KEY(kind, original_id)
+         );
+         CREATE TEMP TABLE legacy_codex_keys (old TEXT PRIMARY KEY, new TEXT NOT NULL);
+         INSERT INTO legacy_codex_keys
+         SELECT session_key, substr(session_key,1,length(session_key)-4) FROM (
+             SELECT session_key FROM session_aliases WHERE platform='codex'
+             UNION SELECT session_key FROM session_flags WHERE platform='codex'
+             UNION SELECT session_key FROM edit_log WHERE platform='codex'
+             UNION SELECT session_key FROM session_summary_cache WHERE platform='codex'
+             UNION SELECT session_key FROM session_content_index_meta WHERE platform='codex'
+         ) WHERE session_key GLOB '*.jsonl.zst'
+           AND (session_key GLOB '/*' OR session_key GLOB '[A-Za-z]:/*');
+         INSERT INTO codex_key_backup_v11
+             SELECT 'alias',id,session_key,title,created_at,updated_at FROM session_aliases
+             WHERE platform='codex' AND session_key IN (SELECT old FROM legacy_codex_keys);
+         INSERT INTO codex_key_backup_v11
+             SELECT 'flag',id,session_key,flag,created_at,NULL FROM session_flags
+             WHERE platform='codex' AND session_key IN (SELECT old FROM legacy_codex_keys);
+         INSERT INTO codex_key_backup_v11
+             SELECT 'history',id,session_key,NULL,NULL,NULL FROM edit_log
+             WHERE platform='codex' AND session_key IN (SELECT old FROM legacy_codex_keys);
+         UPDATE OR IGNORE session_aliases SET session_key=substr(session_key,1,length(session_key)-4)
+             WHERE platform='codex' AND session_key IN (SELECT old FROM legacy_codex_keys);
+         DELETE FROM session_aliases WHERE platform='codex' AND session_key IN (SELECT old FROM legacy_codex_keys);
+         UPDATE OR IGNORE session_flags SET session_key=substr(session_key,1,length(session_key)-4)
+             WHERE platform='codex' AND session_key IN (SELECT old FROM legacy_codex_keys);
+         DELETE FROM session_flags WHERE platform='codex' AND session_key IN (SELECT old FROM legacy_codex_keys);
+         UPDATE edit_log SET session_key=substr(session_key,1,length(session_key)-4)
+             WHERE platform='codex' AND session_key IN (SELECT old FROM legacy_codex_keys);",
+    )?;
+    for table in ["session_summary_cache", "session_content_index_meta", "session_content_index"] {
+        tx.execute_batch(&format!(
+            "DELETE FROM {table} WHERE platform='codex' AND session_key IN
+             (SELECT old FROM legacy_codex_keys UNION SELECT new FROM legacy_codex_keys);"
+        ))?;
+    }
+    tx.execute_batch("DROP TABLE legacy_codex_keys")?;
+    tx.commit()
+}
+
 pub fn init_tables(conn: &Connection) -> SqlResult<()> {
     conn.execute_batch(
         "
@@ -660,6 +715,11 @@ pub fn init_tables(conn: &Connection) -> SqlResult<()> {
             old_content  TEXT    NOT NULL DEFAULT '',
             new_content  TEXT    NOT NULL DEFAULT '',
             created_at   TEXT    NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE TABLE IF NOT EXISTS codex_packed_edits (
+            log_id INTEGER PRIMARY KEY REFERENCES edit_log(id) ON DELETE CASCADE,
+            receipt TEXT NOT NULL
         );
 
         CREATE INDEX IF NOT EXISTS idx_edit_log_platform_session
@@ -727,6 +787,11 @@ pub fn init_tables(conn: &Connection) -> SqlResult<()> {
         "ALTER TABLE session_content_index_meta ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1",
         [],
     );
+    let _ = conn.execute(
+        "ALTER TABLE session_content_index ADD COLUMN search_text_lower TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    migrate_codex_keys(conn)?;
     ensure_builtin_prompts(conn)?;
     Ok(())
 }
@@ -1211,6 +1276,90 @@ mod tests {
             modified_at: "100".to_string(),
         };
         assert!(cache.get("codex", "session.jsonl", &changed).is_none());
+    }
+
+    #[test]
+    fn legacy_codex_keys_migrate_once_without_losing_conflicts_or_touching_other_sources() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_tables(&conn).unwrap();
+        conn.execute_batch(
+            "DROP TABLE codex_key_backup_v11;
+             INSERT INTO session_aliases(platform,session_key,title) VALUES
+             ('codex','//?/C:/a.jsonl.zst','old'),('codex','//?/C:/a.jsonl','preferred'),
+             ('codex','/b.jsonl.zst','only'),('claude','/b.jsonl.zst','other'),
+             ('codex','mf-lab:observatory.jsonl.zst','lab');
+             INSERT INTO session_flags(platform,session_key,flag) VALUES
+             ('codex','/b.jsonl.zst','favorite'),('codex','/b.jsonl','favorite'),
+             ('codex','/b.jsonl.zst','archived');
+             INSERT INTO edit_log(platform,session_key,edit_target) VALUES
+             ('codex','/b.jsonl.zst','/b.jsonl.zst::1');
+             INSERT INTO session_summary_cache(platform,session_key,file_size,modified_at) VALUES
+             ('codex','/b.jsonl.zst',1,'1');"
+        ).unwrap();
+        for _ in 0..2 {
+            init_tables(&conn).unwrap();
+            let count = |sql| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+            assert_eq!(count("SELECT count(*) FROM session_aliases"), 4);
+            assert_eq!(count("SELECT count(*) FROM session_aliases WHERE title='preferred' OR (title='only' AND session_key='/b.jsonl')"), 2);
+            assert_eq!(count("SELECT count(*) FROM session_flags WHERE session_key='/b.jsonl'"), 2);
+            assert_eq!(count("SELECT count(*) FROM edit_log WHERE session_key='/b.jsonl' AND edit_target='/b.jsonl.zst::1'"), 1);
+            assert_eq!(count("SELECT count(*) FROM codex_key_backup_v11 WHERE value='old'"), 1);
+            assert_eq!(count("SELECT count(*) FROM session_summary_cache"), 0);
+        }
+    }
+
+    #[test]
+    fn content_index_created_by_an_older_version_is_upgraded_in_place() {
+        let conn = Connection::open_in_memory().expect("sqlite memory");
+        conn.execute_batch(
+            "CREATE TABLE session_content_index_meta (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                platform TEXT NOT NULL,
+                session_key TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                modified_at TEXT NOT NULL,
+                indexed_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(platform, session_key)
+             );
+             CREATE TABLE session_content_index (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                platform TEXT NOT NULL,
+                session_key TEXT NOT NULL,
+                match_index INTEGER NOT NULL,
+                role TEXT NOT NULL DEFAULT '',
+                texts_json TEXT NOT NULL DEFAULT '[]'
+             );
+             INSERT INTO session_content_index_meta (platform, session_key, file_size, modified_at)
+                VALUES ('codex', 'stale.jsonl', 1, '1');
+             INSERT INTO session_content_index (platform, session_key, match_index, role, texts_json)
+                VALUES ('codex', 'stale.jsonl', 0, 'user', '[\"old needle\"]');",
+        )
+        .expect("old schema");
+        init_tables(&conn).expect("init tables");
+        let conn = Mutex::new(conn);
+        let index = SessionContentIndex::new(&conn);
+
+        let fingerprint = SessionSummaryFingerprint {
+            file_size: 42,
+            modified_at: "100".to_string(),
+        };
+        index
+            .replace(
+                "codex",
+                "session.jsonl",
+                &fingerprint,
+                &[SessionContentEntry::any_text(
+                    0,
+                    "user",
+                    vec!["fresh NEEDLE".to_string()],
+                )],
+            )
+            .expect("index a session on the upgraded table");
+
+        let hits = index
+            .search_platform("codex", "needle", 5)
+            .expect("search the upgraded table");
+        assert_eq!(hits.keys().collect::<Vec<_>>(), ["session.jsonl"]);
     }
 
     #[test]

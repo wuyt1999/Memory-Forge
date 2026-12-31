@@ -77,23 +77,43 @@ pub fn export_raw_jsonl(
 ) -> Result<RawJsonlExportResult, String> {
     ensure_supported(platform)?;
     let root = platform_root(settings, platform)?;
-    let source = source_path(&root, platform, session_key)?;
-    ensure_existing_path_within(&source, &root)?;
-    if source.extension().and_then(|value| value.to_str()) != Some("jsonl") {
-        return Err("The selected session is not backed by a JSONL file".to_string());
-    }
+    let source = if platform == "codex" {
+        if settings.lab.as_ref().is_some_and(|lab| lab.mock_info.is_some()) {
+            return Err("Only local exports are supported".into());
+        }
+        let adapter = crate::platforms::codex_adapter(settings)?;
+        adapter.resolve(session_key)?
+    } else {
+        let path = source_path(&root, platform, session_key)?;
+        ensure_existing_path_within(&path, &root)?;
+        if path.extension().is_none_or(|value| value != "jsonl") {
+            return Err("The selected session is not backed by a JSONL file".to_string());
+        }
+        path
+    };
 
     let output = PathBuf::from(output_path);
     if output.as_os_str().is_empty() {
         return Err("Output path is empty".to_string());
     }
-    let bytes = fs::copy(&source, &output).map_err(|error| {
+    let export_error = |error: std::io::Error| {
         format!(
             "failed to export '{}' to '{}': {error}",
             source.display(),
             output.display()
         )
-    })?;
+    };
+    let bytes = if platform == "codex" {
+        let parent = output.parent().ok_or("Missing destination")?.canonicalize().map_err(export_error)?;
+        let home = root.parent().ok_or("Missing Codex home")?.canonicalize().map_err(export_error)?;
+        if parent.starts_with(&home) || output.extension().is_none_or(|ext| ext != "jsonl") {
+            return Err("Choose a new .jsonl file outside the Codex directory".into());
+        }
+        let destination = parent.join(output.file_name().ok_or("Missing file name")?);
+        platforms::codex::export_copy(&source, &destination)?
+    } else {
+        fs::copy(&source, &output).map_err(export_error)?
+    };
 
     Ok(RawJsonlExportResult {
         platform: platform.to_string(),
@@ -721,5 +741,40 @@ mod tests {
         assert!(Path::new(&third.target_path).is_file());
 
         fs::remove_dir_all(temp).expect("remove temp dir");
+    }
+
+    #[test]
+    fn codex_export_writes_compressed_rollout_as_plain_jsonl() {
+        let temp = std::env::temp_dir().join(format!("memory-forge-transfer-{}", Uuid::new_v4()));
+        let sessions = temp.join("codex-home").join("sessions").join("2026");
+        fs::create_dir_all(&sessions).expect("create sessions dir");
+        let text = "{\"payload\":{\"type\":\"session_meta\",\"id\":\"x1\"}}\n";
+        fs::write(
+            sessions.join("rollout-x1.jsonl.zst"),
+            zstd::bulk::compress(text.as_bytes(), 3).expect("compress"),
+        )
+        .expect("write compressed rollout");
+        let settings = AppSettings {
+            codex_home: Some(temp.join("codex-home").to_string_lossy().into_owned()),
+            ..AppSettings::default()
+        };
+        let session_key = sessions.join("rollout-x1.jsonl").to_string_lossy().into_owned();
+        let output = temp.join("exported.jsonl");
+
+        let result = export_raw_jsonl(&settings, "codex", &session_key, &output.to_string_lossy())
+            .expect("export compressed rollout");
+        let exported = fs::read_to_string(&output).expect("read export");
+        let export = |path: &Path| export_raw_jsonl(&settings, "codex", &session_key, &path.to_string_lossy());
+        assert!(export(&output).is_err());
+        assert!(export(Path::new(&session_key)).is_err());
+        assert!(!Path::new(&session_key).exists());
+        fs::write(sessions.join("rollout-x1.jsonl.zst"), b"corrupt").unwrap();
+        let failed = temp.join("failed.jsonl");
+        assert!(export(&failed).is_err());
+        assert!(!failed.exists());
+        fs::remove_dir_all(&temp).ok();
+
+        assert_eq!(exported, text);
+        assert_eq!(result.bytes, text.len() as u64);
     }
 }

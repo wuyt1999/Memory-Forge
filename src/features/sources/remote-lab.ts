@@ -1,4 +1,5 @@
-import { invoke } from "@tauri-apps/api/core";
+import { isWriting } from "./write-state";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { MessageKey } from "@/features/desktop/i18n";
 import { LAB_SOURCES, type LabSource } from "./model";
@@ -11,6 +12,7 @@ export type RemoteChange =
   | {
       op: "edit";
       clear?: boolean;
+      additional?: [string, string][];
       release?: boolean;
       key: string;
       digest?: string;
@@ -18,6 +20,7 @@ export type RemoteChange =
       old: string;
       text: string;
     }
+  | { op: "deleteTurns"; key: string; digest: string; turns: number[]; release?: boolean; recompact?: boolean }
   | { op: "restore"; key: string; digest: string; backup: string };
 type Read =
   | { op: "indexStep" }
@@ -31,7 +34,9 @@ type Read =
       reverse?: boolean;
     }
   | RemoteChange
-  | { op: "inspect" | "probe"; key: string }
+  | { op: "turnPlan"; key: string }
+  | { op: "inspect"; key: string }
+  | { op: "probe"; key: string; editing: boolean }
   | { op: "project" | "detail"; key: string };
 interface Reply<T> {
   capabilities?: {
@@ -116,6 +121,21 @@ const reasons: Record<string, MessageKey> = {
   SessionAccess: "remote.SessionAccess",
   SessionPath: "remote.SessionPath",
   SessionUnsupported: "remote.SessionUnsupported",
+  ZstdUnavailable: "remote.ZstdUnavailable",
+  TurnBoundary: "turns.invalid",
+  ReplayLimit: "turns.tooLarge",
+  RecompactFailed: "turns.failed",
+  ReplayOpaque: "turns.ReplayOpaque",
+  ReplaySegment: "turns.ReplaySegment",
+  ReplayEnvironment: "turns.ReplayEnvironment",
+  ReplayTimeout: "turns.ReplayTimeout",
+  ReplayRequest: "turns.ReplayRequest",
+  ReplaySummary: "turns.ReplaySummary",
+  ReplayNativeResult: "turns.ReplayNativeResult",
+  TurnSchema: "turns.schema",
+  TurnRealtime: "turns.realtime",
+  TurnCoordinates: "turns.coordinates",
+  ZstdLimit: "remote.ZstdLimit",
   ProjectionConflict: "remote.ProjectionConflict",
   ProjectionPending: "remote.ProjectionPending",
   SessionIO: "remote.SessionIO",
@@ -160,6 +180,27 @@ const reasons: Record<string, MessageKey> = {
   Closed: "remote.lost",
 };
 
+const turnLimitPattern = /^(Turn[A-Za-z]+)\((\d{1,20})\)$/;
+const turnLimits = {
+  TurnBytes: "turns.TurnBytes",
+  TurnRows: "turns.TurnRows",
+  TurnLine: "turns.TurnLine",
+  TurnCount: "turns.TurnCount",
+  TurnHashes: "turns.TurnHashes",
+  TurnHistory: "turns.TurnHistory",
+} as const;
+
+export function turnLimit(error: unknown) {
+  const code = error instanceof Error ? error.message : error;
+  if (typeof code !== "string") {
+    return;
+  }
+  const match = turnLimitPattern.exec(code);
+  if (match && Object.keys(turnLimits).includes(match[1])) {
+    return { key: turnLimits[match[1] as keyof typeof turnLimits], count: match[2] };
+  }
+}
+
 export function remoteError(error: unknown): MessageKey {
   const key = error instanceof Error ? error.message : error;
   if (typeof key === "string" && Object.keys(reasons).includes(key)) {
@@ -179,10 +220,12 @@ async function request<T>(
         execute?: boolean;
       },
   generation?: string,
-  snapshotId?: string
+  snapshotId?: string,
+  onProgress?: (name: string) => void
 ) {
   const { id: sourceId, previewRevision } = target;
   const result = await invoke<Reply<T>>("ssh_lab_remote", {
+    ...(onProgress ? { progress: new Channel<string>(onProgress) } : {}),
     request: {
       version: VERSION,
       sourceId,
@@ -419,6 +462,9 @@ class Connection {
   }
 
   async disconnect() {
+    if (isWriting(this.target.id)) {
+      return;
+    }
     const { ticket } = this.state;
     if (!ticket) {
       return;
@@ -488,10 +534,10 @@ class Connection {
   }
 
   // Serialize requests to the single lab reader. Disconnect bypasses the queue.
-  read<T>(action: Read, ticket: string, signal: AbortSignal): Promise<T> {
+  read<T>(action: Read, ticket: string, signal: AbortSignal, onProgress?: (name: string) => void): Promise<T> {
     const epoch = this.epoch;
     const refresh = action.op === "refresh" || action.op === "refreshTitles";
-    const modifying = action.op === "edit" || action.op === "restore";
+    const modifying = action.op === "edit" || action.op === "deleteTurns" || action.op === "restore";
     const snapshot = refresh ? undefined : this.snapshotId;
     const valid = () =>
       !signal.aborted &&
@@ -509,7 +555,7 @@ class Connection {
         if (!refresh && (!snapshot || snapshot !== this.snapshotId)) {
           throw new Error("SSH_STALE_SNAPSHOT");
         }
-        const result = await request<T>(this.target, action, ticket, snapshot);
+        const result = await request<T>(this.target, action, ticket, snapshot, onProgress);
         this.acceptRead(result, epoch, ticket, signal, refresh, modifying, snapshot);
         return result.data;
       } catch (error) {
@@ -613,13 +659,14 @@ export function useRemoteLab(
   const switchingNow = useRef(false);
   const [switching, setSwitching] = useState(false);
   function setTarget(next: LabSource) {
-    if (!switchingNow.current) {
+    if (!(switchingNow.current || isWriting(target.id))) {
       setConnection(new Connection(revoke, next));
     }
   }
   async function connectSaved(row: DirectProfile) {
     if (
-      !(enabled && row.savedTrust) ||
+      isWriting(target.id) ||
+      !enabled || !row.savedTrust ||
       switchingNow.current ||
       !row.id.startsWith("ssh-direct-")
     ) {

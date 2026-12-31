@@ -13,7 +13,7 @@ const OLD: &str = "MF54_OLD";
 const NEW: &str = "MF54_NEW_变长验证";
 const CONTROL: &str = "MF54_CONTROL";
 
-fn seed(root: &Path, id: &str, text: &str) -> PathBuf {
+pub(crate) fn seed(root: &Path, id: &str, text: &str) -> PathBuf {
     let dir = root.join("sessions/2026/01/01");
     fs::create_dir_all(&dir).unwrap();
     let file = dir.join(format!("rollout-2026-01-01T00-00-00-{id}.jsonl"));
@@ -117,4 +117,43 @@ fn isolated_codex_reload() {
     assert_eq!(other.unwrap(), fs::read(control).unwrap());
     assert!(fs::read_to_string(file).unwrap().contains(NEW));
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore = "requires isolated local Codex CLI, Node 24 and loopback, run alone"]
+fn isolated_codex_turn_deletion() {
+    use packed_write::turns::{plan,save_turns};
+    let root = std::env::temp_dir().join(format!("mf-p54-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let path = seed(&root, A, "MF_KEEP_FIRST");
+    seed(&root, B, CONTROL);
+    let first = fs::read_to_string(&path).unwrap();
+    let body = first.split_once('\n').unwrap().1;
+    let mut output = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    for (id, text) in [("remove", "MF_REMOVE_MIDDLE"), ("last", "MF_KEEP_LAST")] {
+        let turn = body.replace("\"test\"", &format!("\"{id}\"")).replace("MF_KEEP_FIRST", text);
+        output.write_all(turn.as_bytes()).unwrap();
+    }
+    drop(output);
+    let db = database::DbState::new(root.join("forge.db").to_str().unwrap()).unwrap();
+    database::init_tables(&db.conn.lock().unwrap()).unwrap();
+    let settings = AppSettings { codex_home: Some(root.to_string_lossy().into_owned()), ..Default::default() };
+    let key = encode_path_key(&path);
+    let preview = plan(&settings,&key).unwrap();
+    save_turns(&db,&settings,&key,preview["digest"].as_str().unwrap(),&[1],None).unwrap();
+    assert!(!fs::read_to_string(&path).unwrap().contains("MF_REMOVE_MIDDLE"));
+    drop(db);
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/codex-reload-lab.mjs");
+    let mut child = Command::new("node").arg(script).arg(A).arg(B)
+        .env("MF_TURN_CHECK","1").current_dir(&root).stdin(Stdio::piped()).spawn().unwrap();
+    // Keep the pipe open for the lifetime of the isolated peer.
+    let input = child.stdin.take().unwrap();
+    let status = child.wait().unwrap();
+    drop(input);
+    assert!(status.success());
+    for _ in 0..30 {
+        if fs::remove_dir_all(&root).is_ok() {return}
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    assert!(!root.exists());
 }

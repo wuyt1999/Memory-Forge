@@ -131,7 +131,7 @@ function startHost(home) {
     }
   }
   const token = randomBytes(32).toString("hex");
-  const secret = join(home, "token");
+  const secret = join(home, `token-${hosts.length}`);
   writeFileSync(secret, token, { mode: 0o600, flag: "wx" });
   const child = spawn(
     cli,
@@ -285,6 +285,14 @@ async function verifyContext(call, old, changed, compacted = false) {
   } else {
     assert.ok(messages.includes(changed), "edited message missing");
   }
+  if (process.env.MF_TURN_CHECK === "1") {
+    if (compacted) {
+      assert.ok(JSON.stringify(body.input).includes("MF_REMOVE_MIDDLE"));
+      console.error("Deleted middle turn survived in replacement history");
+    } else {
+      assert.ok(messages.includes("MF_KEEP_FIRST"));
+    }
+  }
   assert.ok(messages.includes(text), "current message missing");
   assert.ok(!JSON.stringify(body.input).includes(old), "old marker in input");
   assert.ok(
@@ -334,7 +342,9 @@ async function compactedHost() {
   mkdirSync(join(home, folder), { recursive: true });
   writeFileSync(join(home, "config.toml"), provider, { flag: "wx" });
   const rollout = readFileSync(join(root, folder, name), "utf8");
-  const summary = "MF6_STALE_SUMMARY";
+  const summary = process.env.MF_TURN_CHECK === "1"
+    ? "MF6_STALE_SUMMARY MF_REMOVE_MIDDLE"
+    : "MF6_STALE_SUMMARY";
   const compacted = {
     timestamp: "2026-01-01T00:00:15.000Z",
     type: "compacted",
@@ -651,7 +661,34 @@ async function naturalRelease() {
 }
 
 try {
-  await lifecycle();
+  if (process.argv[4] === "--compaction-study") {
+    const { study } = await import("./codex-compaction-lab.mjs");
+    await study({
+      environment: env,
+      root,
+      target,
+      provider,
+      startHost,
+      connect,
+      resetCapture() {
+        capture = Promise.withResolvers();
+        return capture.promise;
+      },
+    });
+  } else if (process.env.MF_TURN_CHECK === "1") {
+    // Compare two isolated replays of the same shortened synthetic rollout.
+    const stale = await compactedHost();
+    await stale("thread/resume", { threadId: target, modelProvider: "mf_lab" });
+    await verifyContext(stale, "MF_KEEP_FIRST", "MF_KEEP_LAST", true);
+    const client = await connect("memory_forge_turns");
+    await client("thread/resume", { threadId: control, modelProvider: "mf_lab" });
+    const result = await client("thread/resume", { threadId: target, modelProvider: "mf_lab" });
+    assert.deepEqual(result.thread.turns.map(t => t.id), ["test", "last"]);
+    assert.ok(!JSON.stringify(result.thread.turns).includes("MF_REMOVE_MIDDLE"));
+    await verifyContext(client, "MF_REMOVE_MIDDLE", "MF_KEEP_LAST");
+  } else {
+    await lifecycle();
+  }
   if (measureDefault) {
     await naturalRelease();
   }

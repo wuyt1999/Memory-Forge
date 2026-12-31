@@ -69,13 +69,14 @@ export function useConfirmDialog() {
     open: boolean
     title: string
     description: string
+    confirmLabel?: string
     variant: "warning" | "danger"
     resolve: ((value: boolean) => void) | null
   }>({ open: false, title: "", description: "", variant: "warning", resolve: null })
 
-  const confirm = useCallback((opts: { title: string; description: string; variant?: "warning" | "danger" }) => {
+  const confirm = useCallback((opts: { title: string; description: string; confirmLabel?: string; variant?: "warning" | "danger" }) => {
     return new Promise<boolean>((resolve) => {
-      setState({ open: true, title: opts.title, description: opts.description, variant: opts.variant ?? "warning", resolve })
+      setState({ open: true, title: opts.title, description: opts.description, confirmLabel: opts.confirmLabel, variant: opts.variant ?? "warning", resolve })
     })
   }, [])
 
@@ -87,6 +88,7 @@ export function useConfirmDialog() {
     },
     title: state.title,
     description: state.description,
+    confirmLabel: state.confirmLabel,
     variant: state.variant as "warning" | "danger",
     onConfirm: () => {
       if (state.resolve) state.resolve(true)

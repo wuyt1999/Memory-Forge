@@ -18,6 +18,8 @@ export interface RemoteEditor {
 
 export interface RemoteActions {
   disabled: boolean;
+  deleteTurns: (digest: string, turns: number[], release: boolean, recompact?: boolean) => Promise<void>;
+  eraseRange: (blocks: TimelineBlock[]) => void;
   editor?: RemoteEditor;
   select: (block: TimelineBlock, clear: boolean) => void;
 }

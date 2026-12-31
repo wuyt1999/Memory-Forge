@@ -54,24 +54,109 @@ export function BlockTime({ block }: { block: TimelineBlock }) {
   );
 }
 
-interface ReplyHeader {
+interface Toggle {
   key: string;
   open: boolean;
 }
 
-function matchesReply(
-  reply: TimelineBlock[],
-  editingId: string | undefined,
-  needle: string
-) {
-  return reply.some(
-    (b) =>
-      (editingId && editingId === (b.editTarget || b.id)) ||
-      (needle && b.content.toLowerCase().includes(needle))
+interface ProcessToggle extends Toggle {
+  progress: number;
+  thinking: number;
+  tools: number;
+}
+
+interface ReplyHeader {
+  process?: ProcessToggle;
+  reply?: Toggle;
+}
+
+function isAnswer(b: TimelineBlock) {
+  return (
+    b.role === "assistant" &&
+    b.content.trim().length > 0 &&
+    b.sourceMeta?.phase !== "commentary"
   );
 }
 
-// Keep each visible block independently measurable. Hidden rail targets point to the reply toggle.
+// A legacy message can have several editable output_text parts. Keep the
+// entire last such message visible when there is no explicit final phase.
+function answers(group: TimelineBlock[]) {
+  const result = new Set(
+    group.filter((b) => isAnswer(b) && b.sourceMeta?.phase === "final_answer")
+  );
+  if (!result.size) {
+    let i = group.length - 1;
+    while (i >= 0 && !isAnswer(group[i])) {
+      i--;
+    }
+    while (i >= 0 && isAnswer(group[i])) {
+      result.add(group[i]);
+      if (!group[i].sourceMeta?.continuesMessage) {
+        break;
+      }
+      i--;
+    }
+  }
+  return result;
+}
+
+function isPinned(
+  block: TimelineBlock,
+  editingId: string | undefined,
+  needle: string,
+  selection?: ReadonlyMap<string, unknown>
+) {
+  return Boolean(
+    (editingId && (editingId === block.editTarget || editingId === block.id)) ||
+      (needle && block.content.toLowerCase().includes(needle)) ||
+      selection?.has(block.id)
+  );
+}
+
+function processToggle(
+  group: TimelineBlock[],
+  finals: Set<TimelineBlock>,
+  key: string,
+  open: boolean
+) {
+  let progress = 0;
+  let thinking = 0;
+  let tools = 0;
+  for (const b of group) {
+    tools += b.toolCalls?.length ?? 0;
+    if (b.role === "thinking") {
+      thinking++;
+    } else if (!finals.has(b) && b.content.trim()) {
+      progress++;
+    }
+  }
+  return { key, open, progress, thinking, tools };
+}
+
+function hiddenBy(header: ReplyHeader, step: boolean) {
+  if (header.reply?.open === false) {
+    return header.reply.key;
+  }
+  if (step && header.process?.open === false) {
+    return header.process.key;
+  }
+}
+
+function replyEnd(blocks: TimelineBlock[], start: number) {
+  let end = start + 1;
+  while (
+    end < blocks.length &&
+    blocks[end].role !== "user" &&
+    !blocks[end].sourceMeta?.startsTurn &&
+    !blocks[end - 1].sourceMeta?.endsTurn
+  ) {
+    end++;
+  }
+  return end;
+}
+
+// Project only the visible rows. Identity, order, edit targets and the full
+// spectrum always refer to the original blocks, including nested tool calls.
 export function projectReplies(
   blocks: TimelineBlock[],
   group: boolean,
@@ -79,38 +164,88 @@ export function projectReplies(
   needle: string,
   editingId: string | undefined,
   prepend: boolean,
-  foldByDefault = true
+  foldByDefault = false,
+  selection?: ReadonlyMap<string, unknown>
 ) {
   const filteredBlocks: TimelineBlock[] = [];
   const blockIndexById = new Map<string, number>();
   const headers = new Map<string, ReplyHeader>();
-  function appendRange(i: number, end: number, open: boolean) {
-    const start = filteredBlocks.length;
-    for (let j = i; j < end; j++) {
-      blockIndexById.set(blocks[j].id, open ? filteredBlocks.length : start);
-      if (open || j === i) {
-        filteredBlocks.push(blocks[j]);
+  const hidden = new Map<string, string>();
+  const hiddenTools = new Set<string>();
+  const activity = new Set<string>();
+  function append(b: TimelineBlock) {
+    blockIndexById.set(b.id, filteredBlocks.length);
+    filteredBlocks.push(b);
+  }
+  function controls(reply: TimelineBlock[], finals: Set<TimelineBlock>) {
+    const anchor = reply[prepend ? reply.length - 1 : 0].id;
+    const pinned = reply.filter((b) =>
+      isPinned(b, editingId, needle, selection)
+    );
+    const key = `reply::${anchor}`;
+    const header: ReplyHeader = {};
+    if (finals.size && !pinned.length) {
+      header.reply = { key, open: expanded.has(key) === foldByDefault };
+      if (!header.reply.open) {
+        return header;
+      }
+    }
+    const processKey = `process::${anchor}`;
+    if (pinned.some((b) => !finals.has(b) || selection?.has(b.id))) {
+      return header;
+    }
+    const process = processToggle(
+      reply,
+      finals,
+      processKey,
+      expanded.has(processKey)
+    );
+    if (process.tools || reply.length > finals.size) {
+      header.process = process;
+    }
+    return header;
+  }
+  function project(reply: TimelineBlock[]) {
+    const first = reply[0];
+    const index = filteredBlocks.length;
+    const finals = answers(reply);
+    const header = controls(reply, finals);
+    headers.set(first.id, header);
+    for (const b of reply) {
+      const step = !finals.has(b);
+      if (step) {
+        activity.add(b.id);
+      }
+      if (header.process?.open === false && b.toolCalls?.length) {
+        hiddenTools.add(b.id);
+      }
+      const reveal = hiddenBy(header, step);
+      if (reveal) {
+        hidden.set(b.id, reveal);
+        blockIndexById.set(b.id, index);
+        if (b === first) {
+          filteredBlocks.push(b);
+        }
+      } else {
+        append(b);
       }
     }
   }
   for (let i = 0; i < blocks.length; ) {
-    const first = blocks[i];
-    let end = i + 1;
-    let open = true;
-    if (group && first.role !== "user") {
-      while (end < blocks.length && blocks[end].role !== "user") {
-        end++;
-      }
-      const reply = blocks.slice(i, end);
-      const pinned = matchesReply(reply, editingId, needle);
-      if (!pinned) {
-        const key = `reply::${(prepend ? blocks[end - 1] : first).id}`;
-        open = expanded.has(key) === foldByDefault;
-        headers.set(first.id, { key, open });
-      }
+    if (!group || blocks[i].role === "user") {
+      append(blocks[i++]);
+      continue;
     }
-    appendRange(i, end, open);
+    const end = replyEnd(blocks, i);
+    project(blocks.slice(i, end));
     i = end;
   }
-  return { filteredBlocks, blockIndexById, headers };
+  return {
+    filteredBlocks,
+    blockIndexById,
+    headers,
+    hidden,
+    hiddenTools,
+    activity,
+  };
 }

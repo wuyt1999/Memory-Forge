@@ -222,6 +222,7 @@ pub struct BlockProjection {
     blocks: Vec<TimelineBlock>,
     pending_tool_calls: Vec<ToolCallBlock>,
     response_message_signatures: HashSet<(String, String)>,
+    starts_turn: bool,
 }
 
 impl BlockProjection {
@@ -232,22 +233,30 @@ impl BlockProjection {
     }
 
     pub fn push(&mut self, line_index: usize, line: &Value, file_key: &str) {
-        let Self { blocks, pending_tool_calls, response_message_signatures } = self;
         let Some(payload) = line.get("payload") else {
             return;
         };
-        let block_start = blocks.len();
+        let kind = payload["type"].as_str().unwrap_or_default();
+        if line["type"] == "event_msg" && matches!(kind,
+            "task_started" | "turn_started" | "task_complete" | "turn_complete" | "turn_aborted")
+        {
+            // A turn can lack a visible user message. Keep its tools and
+            // progress separate even if an SSH window cuts across the boundary.
+            self.flush_tools();
+            if let Some(last) = self.blocks.last_mut() {
+                last.source_meta["endsTurn"] = json!(true);
+            }
+            self.starts_turn = true;
+            return;
+        }
+        let mut block_start = self.blocks.len();
         let timestamp = line
             .get("timestamp")
             .or_else(|| payload.get("timestamp"))
             .and_then(Value::as_str)
             .map(ToString::to_string);
 
-        match payload
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-        {
+        match kind {
             "message" => {
                 if let Some(role) = codex_message_role(payload) {
                     for part in codex_message_text_parts(payload) {
@@ -272,13 +281,17 @@ impl BlockProjection {
                             }),
                             tool_calls: Vec::new(),
                         };
-                        push_codex_block(blocks, pending_tool_calls, block);
+                        if role == "user" && self.blocks.len() == block_start {
+                            self.flush_tools();
+                            block_start = self.blocks.len();
+                        }
+                        self.push_message(block);
                     }
                 }
             }
             "reasoning" => {
                 if let Some(block) = codex_reasoning_to_block(payload, line_index) {
-                    blocks.push(block);
+                    self.blocks.push(block);
                 }
             }
             "user_message" => {
@@ -288,7 +301,7 @@ impl BlockProjection {
                     .unwrap_or_default()
                     .to_string();
                 if is_internal_codex_user_message(&content)
-                    || response_message_signatures.contains(&("user".to_string(), content.clone()))
+                    || self.response_message_signatures.contains(&("user".to_string(), content.clone()))
                 {
                     return;
                 }
@@ -302,7 +315,9 @@ impl BlockProjection {
                     source_meta: json!({ "lineIndex": line_index }),
                     tool_calls: Vec::new(),
                 };
-                push_codex_block(blocks, pending_tool_calls, block);
+                self.flush_tools();
+                block_start = self.blocks.len();
+                self.push_message(block);
             }
             "agent_message" => {
                 let content = payload
@@ -310,7 +325,7 @@ impl BlockProjection {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
-                if response_message_signatures.contains(&("assistant".to_string(), content.clone()))
+                if self.response_message_signatures.contains(&("assistant".to_string(), content.clone()))
                 {
                     return;
                 }
@@ -324,61 +339,73 @@ impl BlockProjection {
                     source_meta: json!({ "lineIndex": line_index }),
                     tool_calls: Vec::new(),
                 };
-                push_codex_block(blocks, pending_tool_calls, block);
+                self.push_message(block);
             }
             "function_call" => {
                 let tool_call = codex_function_call_to_block(payload, line_index);
-                push_codex_tool_call(pending_tool_calls, tool_call);
+                push_codex_tool_call(&mut self.pending_tool_calls, tool_call);
             }
             "function_call_output" => {
                 let tool_call = codex_function_output_to_block(payload, line_index);
-                push_codex_tool_call(pending_tool_calls, tool_call);
+                push_codex_tool_call(&mut self.pending_tool_calls, tool_call);
             }
             _ => {}
         }
 
-        if let Some(timestamp) = &timestamp {
-            for block in &mut blocks[block_start..] {
-                if let Some(meta) = block.source_meta.as_object_mut() {
-                    meta.insert("createdAt".to_string(), json!(timestamp));
+        for (part, block) in self.blocks[block_start..].iter_mut().enumerate() {
+            let meta = &mut block.source_meta;
+            if let Some(timestamp) = &timestamp {
+                meta["createdAt"] = json!(timestamp);
+            }
+            if std::mem::take(&mut self.starts_turn) {
+                meta["startsTurn"] = json!(true);
+            }
+            if block.role == "assistant" {
+                if let Some(phase @ ("commentary" | "final_answer")) = payload["phase"].as_str() {
+                    meta["phase"] = json!(phase);
+                }
+                if part > 0 {
+                    meta["continuesMessage"] = json!(true);
                 }
             }
         }
     }
 
-    pub fn finish(self) -> Vec<TimelineBlock> {
-        let Self { mut blocks, mut pending_tool_calls, .. } = self;
-        if !pending_tool_calls.is_empty() {
-            if let Some(last_assistant) = blocks
-                .iter_mut()
-                .rev()
-                .find(|block| block.role == "assistant")
-            {
-                last_assistant.tool_calls.append(&mut pending_tool_calls);
-            }
+    fn push_message(&mut self, mut block: TimelineBlock) {
+        if block.role == "assistant" {
+            block.tool_calls.append(&mut self.pending_tool_calls);
         }
-
-        blocks
+        self.blocks.push(block);
     }
-}
 
-fn push_codex_block(
-    blocks: &mut Vec<TimelineBlock>,
-    pending_tool_calls: &mut Vec<ToolCallBlock>,
-    mut block: TimelineBlock,
-) {
-    if block.role == "assistant" {
-        block.tool_calls.append(pending_tool_calls);
-    } else if !pending_tool_calls.is_empty() {
-        if let Some(last_assistant) = blocks
-            .iter_mut()
-            .rev()
-            .find(|block| block.role == "assistant")
+    fn flush_tools(&mut self) {
+        if self.pending_tool_calls.is_empty() {
+            return;
+        }
+        if let Some(assistant) = self.blocks.iter_mut().rev()
+            .take_while(|b| b.role != "user" && b.source_meta["endsTurn"] != true)
+            .find(|b| b.role == "assistant")
         {
-            last_assistant.tool_calls.append(pending_tool_calls);
+            assistant.tool_calls.append(&mut self.pending_tool_calls);
+            return;
         }
+        // No answer in this turn/window. A display-only row keeps tools
+        // accessible without manufacturing an editable message.
+        self.blocks.push(TimelineBlock {
+            id: format!("tools:{}", self.blocks.len()),
+            role: "assistant".into(),
+            content: String::new(),
+            editable: false,
+            edit_target: String::new(),
+            source_meta: json!({ "startsTurn": std::mem::take(&mut self.starts_turn), "toolsOnly": true }),
+            tool_calls: std::mem::take(&mut self.pending_tool_calls),
+        });
     }
-    blocks.push(block);
+
+    pub fn finish(mut self) -> Vec<TimelineBlock> {
+        self.flush_tools();
+        self.blocks
+    }
 }
 
 fn push_codex_tool_call(pending_tool_calls: &mut Vec<ToolCallBlock>, tool_call: ToolCallBlock) {

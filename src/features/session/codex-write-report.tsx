@@ -1,3 +1,4 @@
+import { messagePosition } from "@/features/desktop/write-safety";
 import { describeSaveError } from "@/features/desktop/api";
 import { useDesktop } from "@/features/desktop/provider";
 import type { SessionStatus } from "@/features/desktop/types";
@@ -25,7 +26,7 @@ function readback(
   if (!actual) {
     return "unread";
   }
-  return targets.every((target) => actual.get(target.id) === target.text)
+  return targets.every((target) => actual.get(messagePosition(target.id)) === target.text)
     ? "verified"
     : "mismatch";
 }
@@ -77,12 +78,12 @@ export function useCodexWrite() {
     const detail = read.status === "fulfilled" ? read.value : undefined;
     const actual =
       detail &&
-      new Map(detail.blocks.map((b) => [b.editTarget || b.id, b.content]));
+      new Map(detail.blocks.map((b) => [messagePosition(b.editTarget || b.id), b.content]));
     const result = readback(partial, actual, targets);
-    const ids = new Set(targets.map((target) => target.id));
+    const ids = new Set(targets.map((target) => messagePosition(target.id)));
     const compacted = detail?.blocks.some(
       (block) =>
-        ids.has(block.editTarget || block.id) &&
+        ids.has(messagePosition(block.editTarget || block.id)) &&
         block.sourceMeta?.beforeCompaction === true
     );
     dispatch({

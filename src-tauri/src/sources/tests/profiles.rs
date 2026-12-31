@@ -218,10 +218,15 @@ fn unknown_schema_and_corrupt_records_do_not_break_local_sources_or_reset_storag
     assert!(failed);
     assert_eq!(catalog.len(), 3);
     assert!(store.list().is_err());
-    assert!(f
-        .sources
-        .resolve("session_list", &json!({}), Default::default())
-        .is_ok());
+    // A broken SSH catalog must not prevent browsing the initialized lab.
+    let lab = f.local_lab();
+    let local = f.sources
+        .resolve("session_list", &json!({}), lab.settings(&AppSettings::default()))
+        .unwrap();
+    assert_eq!(local.settings.lab.as_ref().unwrap().home, lab.home);
+    assert!(Arc::ptr_eq(&local.db, &f.sources.entries[0].db));
+    #[cfg(feature = "ssh-lab")]
+    assert!(f.sources.resolve("session_list", &json!({}), Default::default()).is_err());
 }
 
 #[test]

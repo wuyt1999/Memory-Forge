@@ -3,7 +3,10 @@
 use super::*;
 use crate::direct::{authorization::Authorized, Frozen};
 use serde_json::{json, Value};
-use std::{process::Stdio, time::Duration};
+use std::{
+    process::Stdio,
+    time::{Duration, Instant},
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const PROGRAM: &[u8] = concat!(
@@ -11,12 +14,47 @@ const PROGRAM: &[u8] = concat!(
     "\n",
     include_str!("release.py"),
     "\n",
+    include_str!("packed.py"),
+    "\n",
+    include_str!("recompact.py"),
+    "\n",
+    include_str!("turns.py"),
+    "\n",
     include_str!("inspect.py")
 )
 .as_bytes();
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
+struct TurnPreview {
+    prompt: String,
+    time: String,
+    hashes: Vec<String>,
+    count: usize,
+    blocked: bool,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    compacted: bool,
+    #[serde(default)]
+    damaged: bool,
+    #[serde(default)]
+    load: usize,
+    #[serde(default)]
+    replay: usize,
+    #[serde(default)]
+    window: usize,
+    #[serde(default)]
+    summaries: usize,
+    #[serde(default)]
+    fallback: bool,
+    #[serde(default)]
+    opaque: bool,
+}
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 struct Receipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turns: Option<Vec<TurnPreview>>,
     digest: String,
     backups: Vec<String>,
     #[serde(default, rename = "backupTimes", skip_serializing_if = "Option::is_none")]
@@ -33,6 +71,27 @@ struct WriteRevision {
     size: u64,
     modified: u32,
     prefix: String,
+    #[serde(default, rename = "editProof", skip_serializing_if = "Option::is_none")]
+    edit_proof: Option<String>,
+}
+
+pub(super) struct RecentEdit {
+    proof: String,
+    received: Instant,
+}
+
+fn bind_recent_edit(file: &Rollout, change: &Change, request: &mut Value) {
+    if !matches!(
+        change,
+        Change::Probe { editing: true } | Change::Edit { .. } | Change::DeleteTurns { .. }
+    ) {
+        return;
+    }
+    if let Some(edit) = &file.last_edit {
+        if edit.received.elapsed() < Duration::from_secs(60) {
+            request["lastEdit"] = json!(edit.proof);
+        }
+    }
 }
 
 fn hash(s: &str) -> bool {
@@ -65,6 +124,18 @@ fn probe_is_bounded_and_never_supplies_write_authority() {
     assert_eq!(probe_reply(br#"{"error":"Changed"}"#), Err(Error::Changed));
 }
 
+#[test]
+fn invalid_recording_exposes_only_bounded_line_numbers() {
+    assert_eq!(
+        receipt(br#"{"error":"InvalidRecording","line":2545}"#),
+        Err(Error::InvalidRecordingAt(2545))
+    );
+    for line in [json!(0), json!("private"), json!(1_073_741_825)] {
+        let reply = json!({"error":"InvalidRecording","line":line});
+        assert_eq!(receipt(reply.to_string().as_bytes()), Err(Error::InvalidRecording));
+    }
+}
+
 fn receipt(bytes: &[u8]) -> Result<Value> {
     let v: Value = serde_json::from_slice(bytes).map_err(|_| Error::HelperFailed)?;
     if let Some(e) = v["error"].as_str() {
@@ -76,9 +147,18 @@ fn receipt(bytes: &[u8]) -> Result<Value> {
             "ReleaseStopped" => Error::ReleaseStopped,
             "Active" => Error::Active,
             "Ambiguous" => Error::Ambiguous,
-            "InvalidRecording" => Error::InvalidRecording,
+            "InvalidRecording" => match v["line"].as_u64() {
+                Some(n @ 1..=1_073_741_824) => Error::InvalidRecordingAt(n as u32),
+                _ => Error::InvalidRecording,
+            },
             "Changed" => Error::Changed,
             "Limit" => Error::Limit,
+            "TurnBytes" => Error::TurnBytes(v["value"].as_u64().ok_or(Error::HelperFailed)?),
+            "TurnRows" => Error::TurnRows(v["value"].as_u64().ok_or(Error::HelperFailed)?),
+            "TurnLine" => Error::TurnLine(v["value"].as_u64().ok_or(Error::HelperFailed)?),
+            "TurnCount" => Error::TurnCount(v["value"].as_u64().ok_or(Error::HelperFailed)?),
+            "TurnHashes" => Error::TurnHashes(v["value"].as_u64().ok_or(Error::HelperFailed)?),
+            "TurnHistory" => Error::TurnHistory(v["value"].as_u64().ok_or(Error::HelperFailed)?),
             "SessionOwner" => Error::SessionOwner,
             "DirectoryMode" => Error::DirectoryMode,
             "FileMode" => Error::FileMode,
@@ -89,6 +169,21 @@ fn receipt(bytes: &[u8]) -> Result<Value> {
             "ProjectionConflict" => Error::ProjectionConflict,
             "ProjectionPending" => Error::ProjectionPending,
             "SessionUnsupported" => Error::SessionUnsupported,
+            "ZstdUnavailable" => Error::ZstdUnavailable,
+            "TurnBoundary" => Error::TurnBoundary,
+            "ReplayLimit" => Error::ReplayLimit,
+            "RecompactFailed" => Error::RecompactFailed,
+            "ReplayOpaque" => Error::ReplayOpaque,
+            "ReplaySegment" => Error::ReplaySegment,
+            "ReplayEnvironment" => Error::ReplayEnvironment,
+            "ReplayTimeout" => Error::ReplayTimeout,
+            "ReplayRequest" => Error::ReplayRequest,
+            "ReplaySummary" => Error::ReplaySummary,
+            "ReplayNativeResult" => Error::ReplayNativeResult,
+            "TurnSchema" => Error::TurnSchema,
+            "TurnRealtime" => Error::TurnRealtime,
+            "TurnCoordinates" => Error::TurnCoordinates,
+            "ZstdLimit" => Error::ZstdLimit,
             "SessionIO" => Error::SessionIO,
             "SessionMetadata" => Error::SessionMetadata,
             "BackupMode" => Error::BackupMode,
@@ -103,6 +198,11 @@ fn receipt(bytes: &[u8]) -> Result<Value> {
     if r.backup_times.as_ref().is_some_and(|times| {
         times.len() != r.backups.len() || times.iter().any(|ms| *ms > 253_402_300_799_999)
     }) {
+        return Err(Error::HelperFailed);
+    }
+    if r.turns.as_ref().is_some_and(|rows| rows.is_empty() || rows.len() > 2000 || rows.iter().any(|t|
+        t.reason.as_deref().is_some_and(|r| !matches!(r, "near" | "damage" | "tool" | "summary")) || t.count > 200000 || t.count < 2 || t.time.len() > 192 || t.prompt.len() > 720
+            || t.hashes.len() > 128 || !t.hashes.iter().all(|s| hash(s)))) {
         return Err(Error::HelperFailed);
     }
     Ok(json!(r))
@@ -121,12 +221,13 @@ fn verify_write(data: &Value, before: &str, restore: Option<&str>) -> Result<()>
 
 // Only a complete proof makes the changed file readable again. Other
 // inventory entries retain their order and connection-scoped handles.
-fn apply_revision(file: &mut Rollout, data: &Value, request: &Value) -> Result<()> {
+fn apply_revision(file: &mut Rollout, data: &mut Value, request: &Value) -> Result<()> {
     let r: WriteRevision =
         serde_json::from_value(data["revision"].clone()).map_err(|_| Error::HelperFailed)?;
     if !(1..=1024 * 1024 * 1024).contains(&r.size)
         || !hash(&r.before)
         || !hash(&r.prefix)
+        || r.edit_proof.as_deref().is_some_and(|proof| !hash(proof))
         || request["digest"].as_str().is_some_and(|s| s != r.before)
     {
         return Err(Error::HelperFailed);
@@ -137,6 +238,21 @@ fn apply_revision(file: &mut Rollout, data: &Value, request: &Value) -> Result<(
         *byte =
             u8::from_str_radix(&r.prefix[i * 2..i * 2 + 2], 16).map_err(|_| Error::HelperFailed)?;
     }
+    // Keep the proof in the connection worker only. It is neither an
+    // authorization to clear nor a replacement for the backup digest.
+    data["revision"]
+        .as_object_mut()
+        .ok_or(Error::HelperFailed)?
+        .remove("editProof");
+    file.last_edit = r
+        .edit_proof
+        .filter(|_| request["op"] == "edit")
+        .map(|proof| {
+            Box::new(RecentEdit {
+                proof,
+                received: Instant::now(),
+            })
+        });
     file.version = Revision {
         size: r.size,
         modified: r.modified,
@@ -148,11 +264,16 @@ fn apply_revision(file: &mut Rollout, data: &Value, request: &Value) -> Result<(
 }
 
 pub enum Change {
-    Probe,
+    TurnPlan,
+    DeleteTurns { digest: String, turns: Vec<u32>, release: bool, recompact: bool },
+    Probe {
+        editing: bool,
+    },
     Inspect,
     Edit {
         digest: Option<String>,
         role: String,
+        additional: Vec<(String, String)>,
         old: String,
         text: String,
         release: bool,
@@ -170,6 +291,52 @@ pub(super) fn signature(role: &str, text: &str) -> [u8; 32] {
         .finalize()
         .into()
 }
+// The caller caps the entire stream, including all stage lines. Keep the
+// final JSON intact for the existing receipt checks (including trailing data).
+async fn helper_output(
+    stream: impl tokio::io::AsyncRead + Unpin,
+    modifying: bool,
+    mut progress: impl FnMut(&str) -> std::io::Result<()>,
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut output = BufReader::new(stream);
+    let mut data = Vec::new();
+    if modifying {
+        loop {
+            output.read_until(b'\n', &mut data).await?;
+            let [b'@', stage @ .., b'\n'] = &data[..] else {
+                break;
+            };
+            progress(std::str::from_utf8(stage).map_err(std::io::Error::other)?)?;
+            data.clear();
+        }
+    }
+    output.read_to_end(&mut data).await?;
+    Ok(data)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stages_are_not_receipts() {
+    let mut seen = Vec::new();
+    let data = helper_output(&b"@checking\n@verify\n{}\n"[..], true, |s| {
+        seen.push(s.to_owned());
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(seen, ["checking", "verify"]);
+    assert_eq!(data, b"{}\n");
+    let truncated = helper_output(&b"@verify\n"[..], true, |_| Ok(()))
+        .await
+        .unwrap();
+    assert!(receipt(&truncated).is_err());
+    let probe = helper_output(&b"@checking\n{}"[..], false, |_| panic!())
+        .await
+        .unwrap();
+    assert!(probe_reply(&probe).is_err());
+}
+
 impl Inventory {
     pub async fn transaction(
         &mut self,
@@ -177,6 +344,7 @@ impl Inventory {
         change: Change,
         plan: &Frozen,
         grant: &Authorized,
+        progress: impl FnMut(&str) -> std::io::Result<()> + Send,
     ) -> Result<Value> {
         if !self.connection.source_id.starts_with("ssh-live-")
             || self
@@ -193,8 +361,12 @@ impl Inventory {
         if file.changed {
             return Err(Error::Changed);
         }
-        if !file.path.ends_with(".jsonl") || file.denied {
+        let packed = file.path.ends_with(".jsonl.zst");
+        if file.denied || (!packed && !file.path.ends_with(".jsonl")) {
             return Err(Error::SessionAccess);
+        }
+        if matches!(change, Change::TurnPlan | Change::DeleteTurns { .. }) && file.version.size > 1 << 30 {
+            return Err(Error::TurnBytes(file.version.size));
         }
         let (length, prefix) = file.prefix.ok_or(Error::Changed)?;
         let mut request = json!({
@@ -210,25 +382,64 @@ impl Inventory {
         if shown != key {
             return Err(Error::Changed);
         }
-        let probing = matches!(change, Change::Probe);
-        let modifying = !matches!(change, Change::Inspect | Change::Probe);
+        bind_recent_edit(file, &change, &mut request);
+        let probing = matches!(change, Change::Probe { .. });
+        let planning = matches!(change, Change::TurnPlan);
+        let modifying = !matches!(change, Change::TurnPlan | Change::Inspect | Change::Probe { .. });
         let verified = if probing { None } else { self.checked.take() };
         match change {
-            Change::Probe => request["op"] = json!("probe"),
+            Change::Probe { .. } => request["op"] = json!("probe"),
             Change::Inspect => request["op"] = json!("inspect"),
+            Change::TurnPlan => {
+                request["op"] = json!("inspect");
+                request["turnPlan"] = json!(true);
+            }
+            Change::DeleteTurns { digest, turns, release, recompact } => {
+                if recompact { request["recompact"] = json!(true); }
+                if packed && release {
+                    return Err(Error::InvalidBinding);
+                }
+                request["release"] = json!(release);
+                if !verified.is_some_and(|(k,d,_,n)| k == key && d == digest && turns.len() < n
+                    && !turns.is_empty() && turns.iter().all(|i| (*i as usize) < n)) {
+                    return Err(Error::Changed);
+                }
+                request["op"] = json!("edit");
+                request["digest"] = json!(digest);
+                request["clear"] = json!(true);
+                request["text"] = json!("");
+                request["turns"] = json!(turns);
+            }
             Change::Edit {
                 digest,
                 role,
+                additional,
                 old,
                 text,
                 release,
             } => {
+                if packed && (release || digest.is_none()) {
+                    return Err(Error::InvalidBinding);
+                }
                 let bound = match digest.as_ref() {
-                    Some(expected) => verified.is_some_and(|(k, d, _)| k == key && d == *expected),
+                    Some(expected) => verified.is_some_and(|(k, d, _, n)| n == 0 && k == key && d == *expected),
                     None => !text.trim().is_empty(),
                 };
                 if !bound || !ids.contains(&signature(&role, &old)) {
                     return Err(Error::Changed);
+                }
+                if !additional.is_empty() {
+                    if !text.is_empty() || digest.is_none() || additional.len() >= 64 {
+                        return Err(Error::InvalidBinding);
+                    }
+                    let mut seen = std::collections::HashSet::from([signature(&role, &old)]);
+                    for (r, value) in &additional {
+                        let id = signature(r, value);
+                        if !ids.contains(&id) || !seen.insert(id) {
+                            return Err(Error::Ambiguous);
+                        }
+                    }
+                    request["additional"] = json!(additional);
                 }
                 request["op"] = json!("edit");
                 request["digest"] = json!(digest);
@@ -240,7 +451,7 @@ impl Inventory {
             }
             Change::Restore { digest, backup } => {
                 if !verified
-                    .is_some_and(|(k, d, list)| k == key && d == digest && list.contains(&backup))
+                    .is_some_and(|(k, d, list, _)| k == key && d == digest && list.contains(&backup))
                 {
                     return Err(Error::Changed);
                 }
@@ -250,6 +461,7 @@ impl Inventory {
             }
         }
         if modifying {
+            request["progress"] = json!(true);
             self.cache.invalidate(&file.path).await;
         }
         let mut cmd = grant.session_helper(plan)?;
@@ -263,8 +475,8 @@ impl Inventory {
                 .spawn()
                 .map_err(|_| Error::Launch)?;
             let mut input = child.stdin.take().ok_or(Error::Launch)?;
-            let mut output = child.stdout.take().ok_or(Error::Launch)?.take(8193);
-            let mut data = Vec::new();
+            let limit = if planning { 8 * 1024 * 1024 } else { 8192 };
+            let output = child.stdout.take().ok_or(Error::Launch)?.take(limit as u64 + 1);
             let send = async move {
                 input
                     .write_all(format!("{}\n", PROGRAM.len()).as_bytes())
@@ -274,9 +486,9 @@ impl Inventory {
                 drop(input);
                 Ok::<(), std::io::Error>(())
             };
-            tokio::try_join!(send, output.read_to_end(&mut data))
+            let (_, data) = tokio::try_join!(send, helper_output(output, modifying, progress))
                 .map_err(|_| Error::HelperFailed)?;
-            if data.len() > 8192
+            if data.len() > limit
                 || !child
                     .wait()
                     .await
@@ -291,7 +503,14 @@ impl Inventory {
                 receipt(&data)
             }
         };
-        let seconds = if request["release"] == true { 165 } else { 90 };
+        // The helper has a 600s cumulative budget for all paid passes.
+        let seconds = if request["recompact"] == true {
+            720
+        } else if request["release"] == true {
+            165
+        } else {
+            90
+        };
         let outcome = tokio::time::timeout(Duration::from_secs(seconds), task)
             .await
             .unwrap_or(Err(Error::Timeout));
@@ -309,13 +528,36 @@ impl Inventory {
                     | Error::DirectoryMode
                     | Error::FileMode
                     | Error::SessionOwner
+                    | Error::TurnBoundary
+                    | Error::ReplayLimit
+                    | Error::RecompactFailed
+                    | Error::ReplayOpaque
+                    | Error::ReplaySegment
+                    | Error::ReplayEnvironment
+                    | Error::ReplayTimeout
+                    | Error::ReplayRequest
+                    | Error::ReplaySummary
+                    | Error::ReplayNativeResult
+                    | Error::TurnSchema
+                    | Error::TurnRealtime
+                    | Error::TurnCoordinates
+                    | Error::TurnBytes(_)
+                    | Error::TurnRows(_)
+                    | Error::TurnLine(_)
+                    | Error::TurnCount(_)
+                    | Error::TurnHashes(_)
+                    | Error::TurnHistory(_)
+                    | Error::ZstdLimit
+                    | Error::ZstdUnavailable
                     | Error::ProjectionConflict
                     | Error::SessionMetadata
                     | Error::BackupMode
                     | Error::InvalidRecording
+                    | Error::InvalidRecordingAt(_)
                     | Error::Limit)
             )
         {
+            self.files[index].last_edit = None;
             self.files[index].changed = true;
             self.displayed = None;
             self.summaries.remove(&index);
@@ -325,14 +567,15 @@ impl Inventory {
                 }
             }
         }
-        let data = outcome?;
+        let mut data = outcome?;
         if modifying {
-            apply_revision(&mut self.files[index], &data, &request)?;
+            apply_revision(&mut self.files[index], &mut data, &request)?;
             self.recency.retain(|i| *i != index);
         } else if !probing {
             let r: Receipt =
                 serde_json::from_value(data.clone()).map_err(|_| Error::HelperFailed)?;
-            self.checked = Some((key.to_owned(), r.digest, r.backups));
+            if planning != r.turns.is_some() { return Err(Error::HelperFailed); }
+            self.checked = Some((key.to_owned(), r.digest, r.backups, r.turns.map_or(0, |v| v.len())));
         }
         Ok(data)
     }
@@ -344,6 +587,13 @@ fn inspection_reports_only_known_permission_reasons() {
         Err(Error::DirectoryMode)
     );
     assert_eq!(receipt(br#"{"error":"FileMode"}"#), Err(Error::FileMode));
+    assert_eq!(receipt(br#"{"error":"ZstdLimit"}"#), Err(Error::ZstdLimit));
+    assert_eq!(receipt(br#"{"error":"TurnBytes","value":1073741825}"#), Err(Error::TurnBytes(1073741825)));
+    assert_eq!(receipt(br#"{"error":"TurnBytes","value":"not numeric"}"#), Err(Error::HelperFailed));
+    assert_eq!(
+        receipt(br#"{"error":"ZstdUnavailable"}"#),
+        Err(Error::ZstdUnavailable)
+    );
     assert_eq!(
         receipt(br#"{"error":"unexpected path"}"#),
         Err(Error::HelperFailed)
@@ -410,21 +660,68 @@ fn inline_save_only_rebinds_a_proven_revision() {
         prefix: Some((1, [0; 32])),
         changed: true,
         revised: false,
+        last_edit: None,
         denied: false,
     };
     let a = "a".repeat(64);
     let b = "b".repeat(64);
     let proof = json!({"digest":b,"backups":[a],"revision":{"before":a,"size":17,"modified":23,"prefix":b}});
-    let data = receipt(proof.to_string().as_bytes()).unwrap();
-    assert!(apply_revision(&mut file, &data, &json!({"digest":b})).is_err());
+    let mut data = receipt(proof.to_string().as_bytes()).unwrap();
+    assert!(apply_revision(&mut file, &mut data, &json!({"digest":b})).is_err());
     let mut bad = data.clone();
     bad["backups"] = json!([]);
-    assert!(apply_revision(&mut file, &bad, &json!({})).is_err());
+    assert!(apply_revision(&mut file, &mut bad, &json!({})).is_err());
     assert!(file.changed);
     assert_eq!(file.version.size, 1);
-    apply_revision(&mut file, &data, &json!({"op":"edit"})).unwrap();
+    assert!(file.last_edit.is_none());
+    data["revision"]["editProof"] = json!("invalid");
+    assert!(apply_revision(&mut file, &mut data, &json!({"op":"edit"})).is_err());
+    assert!(file.last_edit.is_none());
+    data["revision"]["editProof"] = json!("c".repeat(64));
+    apply_revision(&mut file, &mut data, &json!({"op":"edit"})).unwrap();
+    assert!(data["revision"].get("editProof").is_none());
     assert!(!file.changed && file.revised);
     assert_eq!(file.version.size, 17);
     assert_eq!(file.version.modified, 23);
     assert_eq!(file.prefix, Some((17, [0xbb; 32])));
+    let probe = Change::Probe { editing: true };
+    let attach = |f: &Rollout, op: &Change| {
+        let mut req = json!({});
+        bind_recent_edit(f, op, &mut req);
+        req
+    };
+    let expected = json!({"lastEdit":"c".repeat(64)});
+    assert_eq!(attach(&file, &probe), expected);
+    for text in ["new", ""] {
+        let change = Change::Edit {
+            digest: text.is_empty().then(|| b.clone()),
+            role: "user".into(),
+            old: "old".into(),
+            additional: Vec::new(),
+            text: text.into(),
+            release: false,
+        };
+        assert_eq!(attach(&file, &change), expected);
+    }
+    assert_eq!(attach(&file, &Change::Inspect), json!({}));
+    assert_eq!(attach(&file, &Change::Probe { editing: false }), json!({}));
+    assert_eq!(
+        attach(
+            &file,
+            &Change::Restore {
+                digest: b,
+                backup: a
+            }
+        ),
+        json!({})
+    );
+    file.last_edit.as_mut().unwrap().received -= Duration::from_secs(61);
+    assert_eq!(attach(&file, &probe), json!({}));
+    apply_revision(
+        &mut file,
+        &mut data,
+        &json!({"op":"restore","backup":"b".repeat(64)}),
+    )
+    .unwrap();
+    assert!(file.last_edit.is_none());
 }

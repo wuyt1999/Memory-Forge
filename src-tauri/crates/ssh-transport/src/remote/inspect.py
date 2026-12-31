@@ -103,7 +103,7 @@ def parts(payload):
             yield (role, "response", payload, "content")
         elif isinstance(content, list):
             for item in content:
-                if isinstance(item, dict) and item.get("type", "text") in ("input_text", "output_text", "text"):
+                if isinstance(item, dict) and item.get("type", "text") in ("input_text", "output_text", "text", "Text"):
                     yield (role, "response", item, "text")
 
 
@@ -113,13 +113,77 @@ def unique(pairs):
     return obj
 
 
+class InvalidRow(Refused):
+    def __init__(self, number):
+        super().__init__("InvalidRecording")
+        self.number = number
+
+
+def truncated_reasoning(error):
+    # Inspect only the complete prefix before the unfinished string. Never
+    # serialize this classification probe or use a substring as a type tag.
+    if error.msg != "Unterminated string starting at":
+        return False
+    prefix = error.doc[:error.pos]
+    for suffix in ('null}}', 'null}]}}'):
+        try:
+            row = json.loads(prefix + suffix, object_pairs_hook=unique)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and row.get("type") == "response_item":
+            payload = row.get("payload")
+            return isinstance(payload, dict) and payload.get("type") == "reasoning"
+    return False
+
+
+def recording_row(line, number, allow_truncated):
+    try:
+        try:
+            row = json.loads(line.rstrip(b"\r\n").decode("utf-8"), object_pairs_hook=unique)
+        except json.JSONDecodeError as error:
+            if allow_truncated and line.endswith(b"\n") and truncated_reasoning(error):
+                return None
+            raise
+        if isinstance(row, dict):
+            return row
+    except (ValueError, Refused, RecursionError):
+        pass
+    raise InvalidRow(number)
+
+
+def track_activity(active, payload):
+    kind = payload.get("type")
+    if kind in ("task_started", "turn_started"):
+        return (payload.get("turn_id"),)
+    if kind in ("task_complete", "turn_complete", "turn_aborted"):
+        if active and active[0] is not None:
+            require(payload.get("turn_id") in (None, active[0]), "Active")
+        return None
+    return active
+
+
 def rewrite(src, dst, req):
-    seen = set()
+    extra = req.get("additional", [])
+    if extra:
+        require(req.get("clear") is True and req.get("digest") and not req["text"]
+                and len(extra) < 64, "Denied")
+    targets = [(req["role"], req["old"])] + [(r, s) for r, s in extra]
+    require(all(r in ("user", "assistant") and isinstance(s, str) and s for r, s in targets),
+            "Denied")
+    require(len(set(targets)) == len(targets), "Ambiguous")
+    if req.get("role") == "user" and req["text"]:
+        require(visible_prompt(req["text"]), "Denied")
+    wanted = set(targets)
+    seen = {}
     turn = 0
-    anchor = None
+    last_reply = None
+    previous_message = None
+    active = None
     ordinal = -1
     compacted = False
     found = False
+    skipped = None
+    last_valid = last_match = -1
     src.seek(0)
     while True:
         line = src.readline(ROW + 1)
@@ -128,7 +192,15 @@ def rewrite(src, dst, req):
         require(len(line) <= ROW and src.tell() <= MAX, "Limit")
         ordinal += 1
         if line.strip():
-            row = json.loads(line.decode("utf-8"), object_pairs_hook=unique)
+            row = recording_row(line, ordinal + 1, found and skipped is None)
+            if row is None:
+                if last_match >= 0 and ordinal - last_match <= 3:
+                    raise InvalidRow(ordinal + 1)
+                last_reply = None
+                skipped = ordinal
+                dst.write(line)
+                continue
+            last_valid = ordinal
             if seen and row.get("type") == "compacted":
                 compacted = True
             payload = row.get("payload")
@@ -136,27 +208,64 @@ def rewrite(src, dst, req):
                 if row.get("type") == "session_meta" or payload.get("type") == "session_meta":
                     require(payload.get("id") == req["thread"], "Changed")
                     found = True
-                if payload.get("type") in ("task_started", "task_complete", "turn_aborted"):
-                    turn += 1
+                event = payload.get("type")
                 changed = False
+                if event in ("task_complete", "turn_complete") and last_reply:
+                    old, owner = last_reply
+                    if (payload.get("last_agent_message") == old
+                            and payload.get("thread_id", req["thread"]) == req["thread"]
+                            and (owner is None or payload.get("turn_id", owner) == owner)):
+                        payload["last_agent_message"] = req["text"]
+                        changed = True
+                if event in ("task_started", "task_complete", "turn_started", "turn_complete", "turn_aborted"):
+                    active = track_activity(active, payload)
+                    turn += 1
+                    last_reply = None
+                elif row.get("type") in ("turn_context", "session_meta", "compacted") or event in ("turn_context", "context_compacted"):
+                    turn += 1
+                    last_reply = None
+                message = event in ("message", "agent_message", "user_message") or (
+                    event == "item_completed" and (payload.get("item") or {}).get("type") in ("AgentMessage", "UserMessage"))
+                if message:
+                    last_reply = None
+                matched = None
                 for role, kind, part, field in parts(payload):
-                    if role != req["role"] or part.get(field) != req["old"]:
+                    value = part.get(field)
+                    if not isinstance(value, str) or (role, value) not in wanted:
                         continue
-                    require(kind not in seen, "Ambiguous")
-                    if anchor is None:
-                        anchor = (turn, ordinal)
-                    require(turn == anchor[0] and ordinal - anchor[1] <= 3, "Ambiguous")
+                    if skipped is not None and ordinal - skipped <= 3:
+                        raise InvalidRow(skipped + 1)
+                    last_match = ordinal
+                    matched = (role, value)
+                    require(matched not in seen or previous_message == matched, "Ambiguous")
+                    start, index, kinds, ids = seen.setdefault((role, value), (turn, ordinal, set(), {}))
+                    # Never associate nearby copies that explicitly name different turns/items.
+                    for key, ident in (("turn", payload.get("turn_id")), ("item", payload.get("item_id")),
+                                       ("item", (payload.get("item") or {}).get("id"))):
+                        if ident is not None:
+                            require(isinstance(ident, str) and ids.setdefault(key, ident) == ident, "Ambiguous")
+                    if active and active[0] and "turn" in ids:
+                        require(ids["turn"] == active[0], "Ambiguous")
+                    if role == "assistant":
+                        last_reply = value, ids.get("turn")
+                    require(not changed and kind not in kinds and turn == start
+                            and ordinal - index <= 3, "Ambiguous")
                     require(payload.get("thread_id", req["thread"]) == req["thread"], "Changed")
                     require(not part.get("text_elements"), "Ambiguous")
-                    seen.add(kind)
+                    kinds.add(kind)
                     part[field] = req["text"]
                     changed = True
+                if message:
+                    previous_message = matched
                 if changed:
                     end = b"\r\n" if line.endswith(b"\r\n") else b"\n" if line.endswith(b"\n") else b""
                     line = json.dumps(row, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode() + end
                     require(len(line) <= ROW, "Limit")
         dst.write(line)
-    require(found and seen, "Changed")
+    if skipped is not None and last_valid <= skipped:
+        raise InvalidRow(skipped + 1)
+    require(found and seen.keys() == wanted, "Changed")
+    require(active is None, "Active")
     return compacted
 
 
@@ -242,7 +351,7 @@ def coordinated_write(home, req, src, out, vault, token, before, after):
 
     try:
         with projections(files, home + "/sessions/" + req["path"], req["thread"],
-                         src, out, previous, persist, req["op"] == "restore"):
+                         src, out, previous, persist, req["op"] == "restore", req.get("turns"), req.get("_checkpoint")):
             yield published
     except BaseException as exc:
         if pending and published[0]:
@@ -271,47 +380,112 @@ def lock_status(src, st):
     return {"status": "free"}
 
 
+def edit_proof(req, st, content_digest):
+    # Bind the exact replacement, not just its second-granularity SFTP mtime.
+    fields = (req["path"], req["thread"], revision(st), content_digest)
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+
+def write_status(src, st, req):
+    status = lock_status(src, st)
+    proof = req.get("lastEdit")
+    if (status["status"] != "recent" or not proof or req.get("resumed")
+            or req["op"] not in ("probe", "edit") or st.st_mtime > time.time()):
+        return status, None
+    # Recompute under the lock on BOTH probe and submit. Reuse the result
+    # only within this invocation, never a digest from the UI or an inspect.
+    before = digest(src)
+    require(revision(os.fstat(src.fileno())) == revision(st), "Changed")
+    if fcntl.fcntl(src, fcntl.F_GETLEASE) != fcntl.F_RDLCK:
+        return {"status": "occupied"}, None
+    if edit_proof(req, st, before) != proof:
+        return status, None
+    return {"status": "free"}, before
+
+
+def report(req, stage):
+    if req.get("progress") is True:
+        try:
+            print("@" + stage, flush=True)
+        except OSError:
+            # Losing the client must never prevent unarchive or rollback.
+            pass
+
+
+def verify_released(req, home, path, src, st):
+    require(revision(st) == req["restored_revision"], "Changed")
+    archived = home + "/archived_sessions/" + os.path.basename(path)
+    require(not any(os.path.lexists(p) for p in (path + ".zst", archived, archived + ".zst")), "Changed")
+    require(release_state(database_files(home), req["thread"], path) == req["original_state"], "Changed")
+    require(fcntl.fcntl(src, fcntl.F_GETLEASE) == fcntl.F_RDLCK, "Active")
+    check_connection()
+
+
 def resume_once(resumed):
     require(resumed.get("resumed") and resumed["release"] is False and resumed.get("digest"), "ReleaseStopped")
     try:
-        return run(resumed)
+        return run(resumed, after_release=True)
     except Refused as error:
         if str(error) == "Active":
             raise Refused("ReleaseStopped") from error
         raise
 
 
-def run(req):
+def run(req, after_release=False):
+    require(bool(req.get("resumed")) == after_release, "Denied")
+    if not after_release and req["op"] in ("edit", "restore"):
+        report(req, "checking")
     os.umask(0o077)
     require(os.getuid() != 0, "SessionRoot")
     path = req["path"]
-    require(path.endswith(".jsonl") and all(p not in ("", ".", "..") for p in path.split("/")))
+    require(path.endswith((".jsonl", ".jsonl.zst")) and all(p not in ("", ".", "..") for p in path.split("/")))
     home = req["home"] or os.path.expanduser("~") + "/.codex"
     directory, name = (home + "/sessions/" + path).rsplit("/", 1)
     folder, private = parent(directory, home + "/sessions")
+    packed_guard(name, folder, req)
     with os.fdopen(os.open(name, READ, dir_fd=folder), "rb") as src:
         st = regular(src.fileno(), private)
+        if path.endswith(".jsonl.zst"):
+            if req["op"] == "edit" and "turns" not in req:
+                require(st.st_size <= PackedSession.MAX_FILE, "ZstdLimit")
+            if req["op"] == "inspect":
+                PackedSession()
         require(st.st_size == req["size"] and int(st.st_mtime) == req["mtime"], "Changed")
         require(hashlib.sha256(src.read(req["length"])).hexdigest() == req["prefix"], "Changed")
         token = hashlib.sha256(path.encode()).hexdigest()
         store = ".memory-forge-backups"
         op = req["op"]
         require(op in ("probe", "inspect", "edit", "restore"))
+        before = None
         if op != "inspect":
             require(st.st_mode & 0o200, "SessionMetadata")
-            status = lock_status(src, st)
+            status, before = write_status(src, st, req)
             if op == "probe":
                 require(revision(os.fstat(src.fileno())) == revision(st), "Changed")
                 return status
-            if status["status"] == "occupied" and req.get("release") is True:
+            if req.get("release") is True:
+                require(status["status"] == "occupied", "Changed")
                 resumed = release_for_save(req, home, folder, src, st, token)
                 src.close()
                 return resume_once(resumed)
-            require(status["status"] == "free", "Active")
+            if after_release:
+                require(status["status"] in ("free", "recent"), "Active")
+                before = digest(src)
+                verify_before(req, before)
+                verify_released(req, home, directory + "/" + name, src, st)
+            else:
+                require(status["status"] == "free", "Active")
             require(not os.listxattr(src.fileno()) and st.st_gid == os.getgid(), "SessionMetadata")
-        before = digest(src)
+        if before is None:
+            before = digest(src)
         require(revision(regular(src.fileno(), private)) == revision(st), "Changed")
         key = token + "." + before + "."
+        if op == "inspect" and req.get("turnPlan") is True:
+            stream = PackedSession().stream(src) if path.endswith(".zst") else src
+            turns = turn_preview(stream, req["thread"])
+            require(revision(os.fstat(src.fileno())) == revision(st) and
+                    revision(os.stat(name, dir_fd=folder, follow_symlinks=False)) == revision(st), "Changed")
+            return {"digest": before, "backups": [], "turns": turns}
         if op == "inspect":
             try:
                 vault = os.open(store, DIR, dir_fd=folder)
@@ -350,25 +524,29 @@ def run(req):
         out = create(folder, temp)
         try:
             with out:
-                compacted = None
+                report(req, "prepare")
                 if op == "edit":
-                    require(req["role"] in ("user", "assistant") and req["old"])
-                    require(req["text"] == "" if req.get("clear") is True else req["text"].strip())
-                    compacted = rewrite(src, out, req)
+                    compacted, left, right = stage_recording(req, src, out)
                 else:
                     val = req["backup"]
                     require(len(val) == 64 and all(ch in "0123456789abcdef" for ch in val))
                     with os.fdopen(os.open(key + val + ".bak", READ, dir_fd=vault), "rb") as saved:
                         regular(saved.fileno())
-                        require(digest(saved, out) == val, "Changed")
+                        compacted, left, right = stage_recording(req, src, out, saved)
                 require(out.tell() <= MAX, "Limit")
                 os.fchmod(out.fileno(), stat.S_IMODE(st.st_mode))
                 sync(out)
                 after = digest(out)
                 require(before != after, "Changed")
+                if not after_release:
+                    report(req, "backup")
                 backup(vault, token + "." + after + "." + before + ".bak", src, before)
                 os.fsync(folder)
-                with coordinated_write(home, req, src, out, vault, token, before, after) as published:
+                if after_release:
+                    verify_released(req, home, directory + "/" + name, src, st)
+                report(req, "database")
+                with coordinated_write(home, req, left, right, vault, token, before, after) as published:
+                    report(req, "write")
                     # Repeat the no-follow walk immediately before replacement.
                     current, still_private = parent(directory, home + "/sessions")
                     try:
@@ -378,12 +556,14 @@ def run(req):
                     require(revision(os.stat(name, dir_fd=folder, follow_symlinks=False)) == revision(st), "Changed")
                     require(revision(os.stat(temp, dir_fd=folder, follow_symlinks=False)) == revision(regular(out.fileno(), private)), "Changed")
                     require(fcntl.fcntl(src, fcntl.F_GETLEASE) == fcntl.F_RDLCK, "Active")
-                    if req.get("resumed"):
-                        connected_wait()
+                    if req.get("resumed") or req.get("recompact"):
+                        check_connection()
+                    packed_guard(name, folder, req)
                     os.replace(temp, name, src_dir_fd=folder, dst_dir_fd=folder)
                     published[0] = True
                     temp = None
                     os.fsync(folder)
+                    report(req, "verify")
                     with os.fdopen(os.open(name, READ, dir_fd=folder), "rb") as result:
                         final = regular(result.fileno(), private)
                         prefix = hashlib.sha256(result.read(4096)).hexdigest()
@@ -394,6 +574,7 @@ def run(req):
                                         "modified": int(final.st_mtime), "prefix": prefix}}
                 if compacted is not None:
                     receipt["compacted"] = compacted
+                    receipt["revision"]["editProof"] = edit_proof(req, final, after)
                 return receipt
         finally:
             if temp:
@@ -403,8 +584,13 @@ def run(req):
 if __name__ == "__main__":
     try:
         print(json.dumps(run(json.loads(sys.stdin.buffer.read(256 * 1024 + 1)))))
+    except InvalidRow as error:
+        print(json.dumps({"error": "InvalidRecording", "line": error.number}))
     except Refused as error:
-        print(json.dumps({"error": str(error)}))
+        if len(error.args) == 2:
+            print(json.dumps({"error": error.args[0], "value": error.args[1]}))
+        else:
+            print(json.dumps({"error": str(error)}))
     except BlockingIOError:
         print('{"error":"Active"}')
     except PermissionError:

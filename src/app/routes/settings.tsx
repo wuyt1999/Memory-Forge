@@ -12,8 +12,8 @@ import {
   Sparkles,
   Terminal,
 } from "lucide-react";
-import { type ComponentType, useState } from "react";
-import { Link } from "react-router";
+import { type ComponentType, useEffect, useState } from "react";
+import { Link, useLocation } from "react-router";
 import { localeCatalog, themeCatalog } from "@/features/desktop/catalog";
 import { useDesktop } from "@/features/desktop/provider";
 import { DirectProfilesPanel } from "@/features/sources/direct-profiles-panel";
@@ -91,6 +91,7 @@ export default function SettingsPage() {
     setCloseToTrayOnClose,
     setLaunchOnStartup,
     setReduceMotion,
+    setHideEmptySessions,
     updateSettings,
   } = useDesktop();
   const [draggingPlatformId, setDraggingPlatformId] = useState<string | null>(
@@ -186,6 +187,7 @@ export default function SettingsPage() {
               {t(snapshot.sshLab ? remote.badge : "hud.labMode")}
             </h2>
             <p className="my-2">{t(snapshot.sshLab ? remote.description : "hud.labDescription")}</p>
+            {snapshot.devLocal && <span className="mr-2">{t("sources.localSample")}</span>}
             <code className="break-all">{snapshot.settings.codexHome}</code>
           </section>
         )}
@@ -330,6 +332,12 @@ export default function SettingsPage() {
               onToggle={setReduceMotion}
             />
             <ConversationPreferences />
+            <HudToggleRow
+              checked={snapshot.settings.hideEmptySessions}
+              desc={t("hideEmptySessionsDesc")}
+              label={t("hideEmptySessions")}
+              onToggle={setHideEmptySessions}
+            />
           </div>
         </section>
 
@@ -587,7 +595,7 @@ function ConversationPreferences() {
   return (
     <>
       <HudToggleRow
-        checked={snapshot.settings.foldCodexReplies ?? true}
+        checked={snapshot.settings.foldCodexReplies ?? false}
         desc={t("foldCodexRepliesDesc")}
         label={t("foldCodexReplies")}
         onToggle={(foldCodexReplies) => updateSettings({ foldCodexReplies })}
@@ -741,12 +749,19 @@ function ServerSettings() {
 
 function PersonalSettings() {
   const { snapshot } = useDesktop();
-  if (!snapshot?.personal) {
+  const access = snapshot?.devLocal ?? snapshot?.personal;
+  const { hash } = useLocation();
+  useEffect(() => {
+    if (access && hash === "#local-access") {
+      document.getElementById("local-access")?.scrollIntoView({ block: "start" });
+    }
+  }, [hash, access]);
+  if (!access) {
     return null;
   }
   return (
     <div id="local-access">
-      <LocalAccess access={snapshot.personal} key={JSON.stringify(snapshot.personal)} />
+      <LocalAccess access={access} key={JSON.stringify(access)} />
     </div>
   );
 }

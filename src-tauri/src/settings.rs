@@ -16,10 +16,13 @@ const SETTINGS_FILE_NAME: &str = "settings.json";
 pub struct AppSettings {
     #[serde(skip)]
     pub lab: Option<crate::lab::Lab>,
-    #[cfg(feature = "personal")]
+    #[cfg(feature = "ssh-lab")]
+    #[serde(skip)]
+    pub dev_backup: Option<PathBuf>,
+    #[cfg(any(feature = "personal", feature = "ssh-lab"))]
     #[serde(default)]
     pub local_access: Option<crate::personal::Grant>,
-    #[cfg(feature = "personal")]
+    #[cfg(any(feature = "personal", feature = "ssh-lab"))]
     #[serde(skip)]
     pub revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub theme: String,
@@ -27,10 +30,12 @@ pub struct AppSettings {
     pub close_to_tray_on_close: bool,
     pub launch_on_startup: bool,
     pub reduce_motion: bool,
-    #[serde(default = "enabled_by_default")]
+    #[serde(default)]
     pub fold_codex_replies: bool,
     #[serde(default = "enabled_by_default")]
     pub hide_untitled_remote: bool,
+    #[serde(default = "default_hide_empty_sessions")]
+    pub hide_empty_sessions: bool,
     #[serde(default)]
     pub claude_home: Option<String>,
     #[serde(default)]
@@ -94,12 +99,16 @@ fn display_preferences_survive_settings_upgrade_and_restart() {
         old.as_object_mut().unwrap().remove(name).unwrap();
     }
     let mut saved: AppSettings = serde_json::from_value(old).unwrap();
-    assert!(saved.fold_codex_replies && saved.hide_untitled_remote);
-    saved.fold_codex_replies = false;
+    assert!(!saved.fold_codex_replies && saved.hide_untitled_remote);
+    saved.fold_codex_replies = true;
     saved.hide_untitled_remote = false;
     let data = serde_json::to_vec(&saved).unwrap();
     let loaded: AppSettings = serde_json::from_slice(&data).unwrap();
-    assert!(!loaded.fold_codex_replies && !loaded.hide_untitled_remote);
+    assert!(loaded.fold_codex_replies && !loaded.hide_untitled_remote);
+}
+
+fn default_hide_empty_sessions() -> bool {
+    true
 }
 
 fn default_visible_platforms() -> Vec<String> {
@@ -186,17 +195,20 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             lab: None,
-            #[cfg(feature = "personal")]
+            #[cfg(feature = "ssh-lab")]
+            dev_backup: None,
+            #[cfg(any(feature = "personal", feature = "ssh-lab"))]
             local_access: None,
-            #[cfg(feature = "personal")]
+            #[cfg(any(feature = "personal", feature = "ssh-lab"))]
             revoked: Default::default(),
             theme: "chrono".to_string(),
             locale: "zh-CN".to_string(),
             close_to_tray_on_close: true,
             launch_on_startup: false,
             reduce_motion: false,
-            fold_codex_replies: true,
+            fold_codex_replies: false,
             hide_untitled_remote: true,
+            hide_empty_sessions: default_hide_empty_sessions(),
             claude_home: None,
             codex_home: None,
             codex_project_root: None,
@@ -236,6 +248,7 @@ pub struct AppSettingsPatch {
     pub reduce_motion: Option<bool>,
     pub fold_codex_replies: Option<bool>,
     pub hide_untitled_remote: Option<bool>,
+    pub hide_empty_sessions: Option<bool>,
     pub claude_home: Option<Option<String>>,
     pub codex_home: Option<Option<String>>,
     pub codex_project_root: Option<Option<String>>,
@@ -272,6 +285,8 @@ pub struct DesktopSnapshot {
     pub ssh_lab: bool,
     #[cfg(feature = "personal")]
     pub personal: crate::personal::Status,
+    #[cfg(feature = "ssh-lab")]
+    pub dev_local: crate::personal::Status,
     pub live_ssh: bool,
     pub simulations: bool,
     pub app_name: String,
@@ -296,12 +311,29 @@ pub fn initialize(
     app: &AppHandle,
     state: &SharedSettingsState,
     lab: Option<crate::lab::Lab>,
+    #[cfg(feature = "personal")] smoke: bool,
 ) -> Result<(), String> {
     let mut loaded = load_settings(app)?;
     #[cfg(feature = "personal")]
+    let discover = !smoke;
+    #[cfg(feature = "ssh-lab")]
+    let discover = lab.is_some();
+    #[cfg(any(feature = "personal", feature = "ssh-lab"))]
+    if discover && loaded.local_access.is_none() {
+        if let Some(profile) = dirs::home_dir() {
+            crate::personal::default_local(&mut loaded, &profile.join(".codex"));
+        }
+    }
+    #[cfg(feature = "personal")]
     crate::personal::configure(&mut loaded);
     if let Some(lab) = lab {
+        #[cfg(feature = "ssh-lab")]
+        let grant = loaded.local_access.take();
         loaded = lab.settings(&loaded);
+        #[cfg(feature = "ssh-lab")]
+        {
+            loaded.local_access = grant;
+        }
     }
     let mut guard = state
         .settings
@@ -371,6 +403,7 @@ pub fn update_settings(
             reduce_motion: patch.reduce_motion,
             fold_codex_replies: patch.fold_codex_replies,
             hide_untitled_remote: patch.hide_untitled_remote,
+            hide_empty_sessions: patch.hide_empty_sessions,
             ..Default::default()
         };
         if patch != allowed {
@@ -400,6 +433,10 @@ pub fn update_settings(
     }
     if let Some(hide) = patch.hide_untitled_remote {
         settings.hide_untitled_remote = hide;
+    }
+
+    if let Some(hide_empty_sessions) = patch.hide_empty_sessions {
+        settings.hide_empty_sessions = hide_empty_sessions;
     }
 
     if let Some(claude_home) = patch.claude_home {
@@ -573,12 +610,16 @@ fn snapshot_from_settings(
     let (sources, ssh_profiles_unavailable) = app.state::<crate::sources::Sources>().catalog();
     #[cfg(feature = "personal")]
     let (personal, sources) = crate::personal::snapshot(&settings, sources);
+    #[cfg(feature = "ssh-lab")]
+    let (dev_local, sources) = crate::personal::dev_snapshot(&settings, sources, &data_dir);
     Ok(DesktopSnapshot {
         sources,
         ssh_profiles_unavailable,
         isolated: settings.lab.is_some() || cfg!(feature = "personal"),
         #[cfg(feature = "personal")]
         personal,
+        #[cfg(feature = "ssh-lab")]
+        dev_local,
         live_ssh: crate::lab::live_ssh(settings.lab.is_some()),
         simulations: crate::lab::simulations(settings.lab.is_some()),
         ssh_lab: settings.lab.is_some() && cfg!(feature = "ssh-lab"),

@@ -190,12 +190,12 @@ def reconcile_release(vault, token, tid, path, home, before):
     raise Refused("ReleaseStopped")
 
 
-def connected_wait(seconds=0):
+def check_connection():
     # No input is expected. A closed output pipe means we lost the SSH caller.
     import select
     poll = select.poll()
     poll.register(sys.stdout.fileno(), select.POLLERR | select.POLLHUP)
-    require(not poll.poll(int(seconds * 1000 + 0.999)), "ReleaseStopped")
+    require(not poll.poll(0), "ReleaseStopped")
 
 
 def release_for_save(req, home, folder, src, st, token):
@@ -205,9 +205,23 @@ def release_for_save(req, home, folder, src, st, token):
     path = home + "/sessions/" + req["path"]
     archived = home + "/archived_sessions/" + os.path.basename(path)
     marker = token + ".release"
-    require(req["op"] == "edit" and not req.get("clear") and req["text"].strip()
-            and req["text"] != req["old"] and req["role"] in ("user", "assistant")
-            and req.get("digest") is None, "Denied")
+    clear = req.get("clear") is True
+    require(req["op"] == "edit" and req.get("release") is True and not req.get("resumed"), "Denied")
+    if "turns" in req:
+        require(clear and not any(k in req for k in ("role", "old", "additional")), "Denied")
+    else:
+        require(req.get("old") and req["text"] != req["old"]
+                and req.get("role") in ("user", "assistant"), "Denied")
+
+    def no_twins():
+        require(not os.path.lexists(path + ".zst") and not os.path.lexists(archived + ".zst"),
+                "Changed")
+
+    no_twins()
+    if clear:
+        require(req["text"] == "" and req.get("digest"), "Denied")
+    else:
+        require(req["text"].strip() and req.get("digest") is None, "Denied")
     try:
         require(str(uuid.UUID(tid)) == tid and path.endswith("-" + tid + ".jsonl")
                 and Path(archived).resolve() == Path(archived) and not os.path.lexists(archived),
@@ -219,9 +233,15 @@ def release_for_save(req, home, folder, src, st, token):
         original = release_state(files, tid, path)
         endpoint = release_endpoint(path)
         before = digest(src)
-        # Confirm a unique editable message before touching the runtime.
-        with open(os.devnull, "wb") as sink:
-            rewrite(src, sink, req)
+        # A clear must bind the user's inspected revision BEFORE any archive.
+        verify_before(req, before)
+        # Confirm every target before touching the runtime.
+        if "turns" in req:
+            cut = cut_turns(src, tid, req["turns"], req.get("recompact", False))
+            preflight_history(files, tid, cut)
+        else:
+            with open(os.devnull, "wb") as sink:
+                rewrite(src, sink, req)
         try:
             os.mkdir(".memory-forge-backups", 0o700, dir_fd=folder)
         except FileExistsError:
@@ -236,12 +256,14 @@ def release_for_save(req, home, folder, src, st, token):
             except FileNotFoundError:
                 continue
             raise Refused("ProjectionPending")
+        report(req, "backup")
         backup(vault, token + "." + before + ".pre-release", src, before)
         with release_client(endpoint, tid) as call:
             confirm_idle(call("thread/read")["thread"], tid, path)
             require(release_state(files, tid, path) == original, "Changed")
             require(revision(os.stat(path, follow_symlinks=False)) == revision(st), "Changed")
-            connected_wait()
+            no_twins()
+            check_connection()
             with create(vault, marker) as log:
                 log.write(json.dumps(dict(thread=tid, digest=before, state=release_fingerprint(original))).encode())
                 sync(log)
@@ -249,7 +271,10 @@ def release_for_save(req, home, folder, src, st, token):
             # Finish restoring even when an SSH client disappears mid-move.
             previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)
             try:
-                move_once(call, endpoint, tid, path, archived, before)
+                def tracked(method):
+                    report(req, "archive" if method == "thread/archive" else "unarchive")
+                    return call(method)
+                move_once(tracked, endpoint, tid, path, archived, before)
                 require(release_state(database_files(home), tid, path) == original, "ReleasePending")
                 os.unlink(marker, dir_fd=vault)
                 os.fsync(vault)
@@ -257,14 +282,17 @@ def release_for_save(req, home, folder, src, st, token):
                 raise Refused("ReleasePending") from exc
             finally:
                 signal.signal(signal.SIGHUP, previous)
+        report(req, "recheck")
         restored = os.stat(path, follow_symlinks=False)
-        require(restored.st_size == st.st_size, "Changed")
-        wait = 60 - (time.time() - restored.st_mtime)
-        require(wait <= 61, "Changed")
-        connected_wait(wait + 0.1 if wait > 0 else 0)
+        require(restored.st_size == st.st_size and restored.st_mtime <= time.time() + 1, "Changed")
+        check_connection()
         require(revision(os.stat(path, follow_symlinks=False)) == revision(restored), "Changed")
         require(release_state(database_files(home), tid, path) == original, "Changed")
-        return dict(req, release=False, resumed=True, mtime=int(restored.st_mtime), digest=before)
+        no_twins()
+        # Only resume_once can pass this evidence back into run. Reopen by
+        # name and verify under a new lease, never trust mtime alone.
+        return dict(req, release=False, resumed=True, mtime=int(restored.st_mtime),
+                    digest=before, restored_revision=revision(restored), original_state=original)
     except Refused:
         raise
     except Exception as exc:

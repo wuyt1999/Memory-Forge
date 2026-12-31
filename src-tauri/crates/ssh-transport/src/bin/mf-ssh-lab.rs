@@ -21,6 +21,18 @@ use serde_json::{json, Value};
 use std::{io, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(windows)]
+fn publish_progress(stage: &str) -> io::Result<()> {
+    use std::io::Write;
+    let index = protocol::STAGES
+        .iter()
+        .position(|&name| name == stage)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let mut out = io::stdout().lock();
+    out.write_all(&(protocol::PROGRESS | index as u32).to_be_bytes())?;
+    out.flush()
+}
+
 #[derive(Default)]
 struct Worker {
     dynamic: Option<protocol::DynamicPlan>,
@@ -297,8 +309,10 @@ impl Worker {
                 detail.session_key = key;
                 Ok(json!({"detail":detail,"more":more}))
             }
-            Action::Probe { ref key }
+            Action::Probe { ref key, .. }
             | Action::Inspect { ref key }
+            | Action::TurnPlan { ref key }
+            | Action::DeleteTurns { ref key, .. }
             | Action::Edit { ref key, .. }
             | Action::Restore { ref key, .. } => {
                 #[cfg(windows)]
@@ -306,9 +320,14 @@ impl Worker {
                     use memory_forge_ssh::remote::Change;
                     let native = self.sessions.resolve(key)?.clone();
                     let change = match action {
+                        Action::TurnPlan { .. } => Change::TurnPlan,
+                        Action::DeleteTurns { digest, turns, release, recompact, .. } => {
+                            Change::DeleteTurns { digest, turns, release, recompact }
+                        }
                         Action::Edit {
                             digest,
                             role,
+                            additional,
                             old,
                             text,
                             release,
@@ -316,6 +335,7 @@ impl Worker {
                         } => Change::Edit {
                             digest,
                             role,
+                            additional,
                             old,
                             text,
                             release,
@@ -323,7 +343,7 @@ impl Worker {
                         Action::Restore { digest, backup, .. } => {
                             Change::Restore { digest, backup }
                         }
-                        Action::Probe { .. } => Change::Probe,
+                        Action::Probe { editing, .. } => Change::Probe { editing },
                         _ => Change::Inspect,
                     };
                     self.inventory
@@ -334,6 +354,7 @@ impl Worker {
                             change,
                             self.policy.as_deref().ok_or(Error::Denied)?,
                             self.consent.as_ref().ok_or(Error::Denied)?,
+                            publish_progress,
                         )
                         .await
                 }

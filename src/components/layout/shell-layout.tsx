@@ -1,4 +1,3 @@
-import { PersonalWelcome } from "@/features/sources/personal";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -39,7 +38,7 @@ import { Link, Outlet, useLocation, useNavigate } from "react-router";
 import { ConfirmDialog, useConfirmDialog } from "@/components/ui/confirm-dialog";
 import { FloatingMenu } from "@/components/ui/floating-menu";
 import { isDirtyEdit, useDesktop } from "@/features/desktop/provider";
-import { isLab } from "@/features/sources/model";
+import { DEV_LOCAL, isLab } from "@/features/sources/model";
 import { SourceSelector } from "@/features/sources/source-selector";
 import { hasBackupWrite, readOnlyCodex } from "@/features/desktop/write-safety";
 import type {
@@ -325,6 +324,10 @@ export default function ShellLayout() {
   const writeBadge = hasBackupWrite(snapshot, state.sessionDetail?.platform)
     ? t("hud.safeWriteBadge")
     : t("hud.editLogOnlyBadge");
+  const detail = state.sessionDetail;
+  const editable = source.canEdit && detail && !readOnlyCodex(detail.platform, detail.sessionKey, detail);
+  const statusBadge = editable ? writeBadge : t("sources.readOnly");
+  const packedRemote = source.id.startsWith("ssh-live-") && detail?.remoteView?.packed;
   const isolated = snapshot ? Boolean(snapshot.isolated) : undefined;
   useEffect(() => {
     if (isolated !== false) {
@@ -713,7 +716,6 @@ export default function ShellLayout() {
 
   return (
     <div className="grid h-screen w-screen grid-rows-[38px_minmax(0,1fr)] overflow-hidden bg-[var(--bg-void)] text-[var(--text-hi)]">
-      <PersonalWelcome />
       {/* Global Toast Notice / Error */}
       {notice && (
         <div className="hud-mono fixed right-6 bottom-9 z-50 flex items-center gap-2 rounded-[5px] border border-[var(--emerald-line)] bg-[var(--bg-panel)] px-3 py-1.5 text-xs text-[var(--emerald-fg)] shadow-2xl">
@@ -1350,8 +1352,7 @@ export default function ShellLayout() {
                 <span className="inline-flex items-center gap-1.5 text-[var(--emerald-fg)]">
                   <span className="size-1.5 rounded-full bg-[var(--emerald)]" />
                   <span>
-                    {source.canEdit && !readOnlyCodex(state.sessionDetail?.platform, state.sessionDetail?.sessionKey)
-                      ? writeBadge : t("sources.readOnly")}
+                    {packedRemote ? t("remote.packedBadge") : statusBadge}
                   </span>
                 </span>
               )}
@@ -2190,7 +2191,14 @@ export default function ShellLayout() {
 }
 
 function BuildBadge() {
-  const { snapshot, t, remote } = useDesktop();
+  const { snapshot, t, remote, source } = useDesktop();
+  if (source.id === DEV_LOCAL) {
+    return (
+      <Link className="hud-btn text-[var(--cyan-fg)]" to="/settings#local-access">
+        {t("settings")} · Codex
+      </Link>
+    );
+  }
   if (snapshot?.personal) {
     return (
       <Link className="hud-btn text-[var(--cyan-fg)]" to="/settings#local-access">

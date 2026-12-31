@@ -1,3 +1,4 @@
+import { useWriting } from "./write-state";
 import {
   ArrowRight,
   Cable,
@@ -99,7 +100,7 @@ export function RemotePanel() {
       : `WSL · ${target.distro}`;
   const ready = phase === "ready";
   const opening = phase === "connecting" || phase === "testing";
-  const busy = opening || phase === "checking" || phase === "disconnecting";
+  const busy = useWriting(target.id) || opening || phase === "checking" || phase === "disconnecting";
   const available = phase === "disconnected";
   return (
     <section
@@ -198,7 +199,7 @@ export function RemotePanel() {
           {ready || opening ? (
             <button
               className="hud-btn"
-              disabled={!ticket}
+              disabled={!ticket || (busy && ready)}
               onClick={() => connection.disconnect()}
               type="button"
             >

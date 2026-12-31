@@ -59,25 +59,39 @@ def database_files(home):
         os.close(root)
 
 
+def projection_parts(payload):
+    yield from parts(payload)
+    if payload.get("type") in ("task_complete", "turn_complete"):
+        yield "assistant", "final", payload, "last_agent_message"
+
+
 def changes_between(src, dst, thread):
     # Restore derives the inverse from verified files, never from executable
     # instructions or arbitrary SQL in a backup. Ordinals count physical rows.
     src.seek(0)
     dst.seek(0)
-    changes = []
-    target = None
+    groups = {}
+    anchor = None
     ordinal = 0
     while True:
         a, b = src.readline(ROW + 1), dst.readline(ROW + 1)
         if not a and not b:
             break
         require(a and b and max(len(a), len(b)) <= ROW, "ProjectionConflict")
+        if b"task_" in a or b"turn_" in a:
+            row = recording_row(a, ordinal + 1, True) or {}
+            event = row.get("payload") if row.get("type") == "event_msg" else None
+            if isinstance(event, dict):
+                if event.get("type") in ("task_started", "turn_started"):
+                    anchor = (event.get("turn_id"), ordinal, src.tell() - len(a))
+                elif event.get("type") in ("task_complete", "turn_complete", "turn_aborted"):
+                    anchor = None
         if a != b:
             left, right = [json.loads(x, object_pairs_hook=unique) for x in (a, b)]
             payload = left["payload"]
             require(payload.get("thread_id", thread) == thread, "ProjectionConflict")
-            old_parts = list(parts(payload))
-            new_parts = list(parts(right["payload"]))
+            old_parts = list(projection_parts(payload))
+            new_parts = list(projection_parts(right["payload"]))
             require(len(old_parts) == len(new_parts), "ProjectionConflict")
             changed = False
             for (role, kind, part, field), (_, _, other, key) in zip(old_parts, new_parts):
@@ -86,17 +100,25 @@ def changes_between(src, dst, thread):
                     continue
                 require(isinstance(old, str) and isinstance(new, str) and not changed,
                         "ProjectionConflict")
-                require(target is None or target == (role, old, new), "ProjectionConflict")
-                target = (role, old, new)
+                changes = groups.setdefault((role, old, new), [])
+                require(len(groups) <= 64, "ProjectionConflict")
                 part[field] = new
                 item = payload.get("item") or {}
                 changes.append((left.get("ordinal", ordinal), src.tell(), len(b) - len(a),
-                                kind, item.get("id"), payload.get("turn_id")))
+                                kind, payload.get("item_id") or item.get("id"), payload.get("turn_id"),
+                                anchor if "ordinal" not in left else None))
                 changed = True
-            require(changed and left == right and len(changes) <= 3, "ProjectionConflict")
+            require(changed and left == right and len(changes) <= 4, "ProjectionConflict")
         ordinal += 1
-    require(target and all(type(c[0]) is int and c[0] >= 0 for c in changes), "ProjectionConflict")
-    return target, changes
+    require(groups and all(type(c[0]) is int and c[0] >= 0
+                           for changes in groups.values() for c in changes), "ProjectionConflict")
+    for changes in groups.values():
+        kinds = [x[3] for x in changes]
+        require(len(kinds) == len(set(kinds)) and kinds != ["final"], "ProjectionConflict")
+    if len(groups) > 1:
+        require(all(not old for _, old, _ in groups) or all(not new for _, _, new in groups),
+                "ProjectionConflict")
+    return list(groups.items())
 
 
 def patch_item(raw, role, old, new):
@@ -148,12 +170,22 @@ def legacy_restore(c, tid, dst, target, changes):
     return False
 
 
-def update_history(c, tid, target, changes, size, saved):
+def update_history(c, tid, target, changes, size, saved, previous=None):
     role, old, new = target
     expected = "userMessage" if role == "user" else "agentMessage"
-    completed = [x for x in changes if x[3] == "completed"]
+    candidates = [x for x in changes if x[3] == "completed"] or [x for x in changes if x[3] != "final"]
     hits = 0
-    for ordinal, _, _, _, item, turn in completed or changes:
+    for ordinal, _, _, _, item, turn, anchor in candidates:
+        if anchor and anchor[0]:
+            owner, physical, start = anchor
+            require(not turn or turn == owner, "ProjectionConflict")
+            turn = owner
+            if any(r[1] == "rollout_ordinal" for r in c.execute("PRAGMA hist.table_info(thread_turns)")):
+                origins = c.execute("SELECT rollout_ordinal,rollout_byte_offset FROM hist.thread_turns "
+                                    "WHERE thread_id=? AND turn_id=? LIMIT 2", (tid, owner)).fetchall()
+                require(len(origins) == 1 and origins[0][1] == start and type(origins[0][0]) is int
+                        and origins[0][0] >= 0, "ProjectionConflict")
+                ordinal += origins[0][0] - physical
         sql = ("SELECT turn_id,item_id,item_type,item_json FROM hist.thread_items "
                "WHERE thread_id=? AND rollout_ordinal=? LIMIT 2")
         rows = c.execute(sql, (tid, ordinal)).fetchall()
@@ -164,6 +196,12 @@ def update_history(c, tid, target, changes, size, saved):
         require(kind == expected and (not item or item_id == item) and
                 (not turn or turn_id == turn) and len(raw) <= ROW, "ProjectionConflict")
         changed = patch_item(raw, role, old, new)
+        if previous is not None and "item" in previous:
+            original_turn, original_id, original = previous["item"]
+            require((turn_id, item_id) == (original_turn, original_id)
+                    and json.loads(original, object_pairs_hook=unique) == json.loads(changed),
+                    "ProjectionConflict")
+            changed = original
         saved["item"] = [turn_id, item_id, raw]
         args = (tid, turn_id, item_id, ordinal)
         where = " WHERE thread_id=? AND turn_id=? AND item_id=? AND rollout_ordinal=?"
@@ -172,27 +210,58 @@ def update_history(c, tid, target, changes, size, saved):
                 "ProjectionConflict")
         require(c.execute("SELECT item_json FROM hist.thread_items" + where, args).fetchone()
                 == (changed,), "ProjectionConflict")
+        matched_ordinal = ordinal
         hits += 1
     cursor = c.execute("SELECT next_rollout_byte_offset FROM hist.thread_history_projection_state "
                        "WHERE thread_id=?", (tid,)).fetchone()
     if not hits:
-        require(not cursor and not c.execute("SELECT 1 FROM hist.thread_items WHERE thread_id=? LIMIT 1",
-                                             (tid,)).fetchone(), "ProjectionConflict")
+        # A legacy event can predate indexing of this role. Never exempt a
+        # missing completed item, an occupied ordinal, or a partial role index.
+        legacy_event = len(changes) == 1 and changes[0][3] == "event" and not changes[0][4]
+        if legacy_event:
+            require(not c.execute("SELECT 1 FROM hist.thread_items WHERE thread_id=? AND item_type=? LIMIT 1",
+                                  (tid,expected)).fetchone(), "ProjectionConflict")
+        else:
+            require(not cursor and not c.execute("SELECT 1 FROM hist.thread_items WHERE thread_id=? LIMIT 1",
+                                                 (tid,)).fetchone(), "ProjectionConflict")
     if cursor:
         require(0 <= cursor[0] <= size, "ProjectionConflict")
-    # Compare in original byte coordinates even when both mirrors changed.
-    saved["offsets"] = [[end, delta] for _, end, delta, *_ in changes if delta]
-    for end, delta in reversed(saved["offsets"]):
-        for table, col in (("thread_turns", "rollout_byte_offset"),
-                           ("thread_turns", "rollout_end_byte_offset"),
-                           ("thread_history_projection_state", "next_rollout_byte_offset")):
-            c.execute(f"UPDATE hist.{table} SET {col}={col}+? WHERE thread_id=? AND {col}>=?",
-                      (delta, tid, end))
     if role != "user" or not hits:
         return False
     first = c.execute("SELECT min(rollout_ordinal) FROM hist.thread_items "
                       "WHERE thread_id=? AND item_type='userMessage'", (tid,)).fetchone()[0]
-    return first in [x[0] for x in completed or changes]
+    return first == matched_ordinal
+
+
+def update_offsets(c, tid, groups, saved, previous, size):
+    state = "thread_history_projection_state"
+    cols = {r[1] for r in c.execute("PRAGMA hist.table_info(thread_history_projection_state)")}
+    fields = [("thread_turns", "rollout_byte_offset"), ("thread_turns", "rollout_end_byte_offset"),
+              (state, "next_rollout_byte_offset")]
+    if "items_revision_byte_offset" in cols:
+        fields.append((state, "items_revision_byte_offset"))
+    revision = (previous or {}).get("revision")
+    row = None
+    if "items_revision" in cols:
+        row = c.execute("SELECT items_revision FROM hist.thread_history_projection_state "
+                        "WHERE thread_id=? AND items_revision IS NOT NULL", (tid,)).fetchone()
+    if revision is not None:
+        require(row and row[0] == revision[1], "ProjectionConflict")
+    if row:
+        new = revision[0] if revision else c.execute("SELECT hex(randomblob(16))").fetchone()[0]
+        require(isinstance(row[0], str) and isinstance(new, str), "ProjectionConflict")
+        saved["revision"] = [row[0], new]
+        c.execute("UPDATE hist.thread_history_projection_state SET items_revision=? WHERE thread_id=?", (new, tid))
+    for table, col in fields:
+        require(not c.execute(f"SELECT 1 FROM hist.{table} WHERE thread_id=? AND "
+                              f"({col}<0 OR {col}>?) LIMIT 1", (tid, size)).fetchone(), "ProjectionConflict")
+    changes = sorted((x for _, rows in groups for x in rows), key=lambda x: x[1])
+    # Compare in original byte coordinates even when both mirrors changed.
+    saved["offsets"] = [[end, delta] for _, end, delta, *_ in changes if delta]
+    for end, delta in reversed(saved["offsets"]):
+        for table, col in fields:
+            c.execute(f"UPDATE hist.{table} SET {col}={col}+? WHERE thread_id=? AND {col}>=?",
+                      (delta, tid, end))
 
 
 def summary_text(text):
@@ -202,20 +271,32 @@ def summary_text(text):
     return text[:-1] if text.endswith("\n") else text
 
 
-def update_summary(c, tid, path, target, saved, allowed):
+def update_summary(c, tid, path, target, saved, allowed, sync_title=True, known_first=False):
     role, old, new = target
     fields = ("first_user_message", "preview", "title")
-    row = c.execute("SELECT rollout_path,first_user_message,preview,title FROM summary.threads "
-                    "WHERE id=?", (tid,)).fetchone()
-    if not row:
+    columns = {r[1] for r in c.execute("PRAGMA summary.table_info(threads)")}
+    require({"id", "rollout_path"}.issubset(columns), "ProjectionConflict")
+    selection = ",".join(col if col in columns else "NULL" for col in fields)
+    rows = c.execute("SELECT rollout_path," + selection + " FROM summary.threads "
+                     "WHERE id=? LIMIT 2", (tid,)).fetchall()
+    if not rows:
+        require(not allowed or not allowed.get("fields"), "ProjectionConflict")
         return
-    require(row[0] == path, "ProjectionConflict")
+    require(len(rows) == 1, "ProjectionConflict")
+    row = rows[0]
+    # Some state DBs retain the logical .jsonl path after compression.
+    # packed_guard rejects any simultaneously present uncompressed recording.
+    require(row[0] == path or (path.endswith(".jsonl.zst") and row[0] == path[:-4]),
+            "ProjectionConflict")
     if role != "user" or allowed is False:
         return
     candidates = (old, summary_text(old))
     if allowed is None and row[1] and row[1] not in candidates:
+        require(not known_first, "ProjectionConflict")
         return
     for col, value in zip(fields, row[1:]):
+        if col == "title" and not sync_title:
+            continue
         replacement = new
         if allowed is not None:
             if col not in allowed["fields"]:
@@ -224,7 +305,7 @@ def update_summary(c, tid, path, target, saved, allowed):
             replacement = allowed["fields"][col]
             require(value == expected and expected in candidates
                     and replacement in (new, summary_text(new)), "ProjectionConflict")
-        elif not row[1] or not value or value not in candidates:
+        elif (not row[1] and not known_first) or not value or value not in candidates:
             continue
         elif value != old:
             replacement = summary_text(new)
@@ -237,7 +318,7 @@ def update_summary(c, tid, path, target, saved, allowed):
 
 
 @contextlib.contextmanager
-def projections(files, path, tid, src, dst, previous, persist, restoring=False):
+def projections(files, path, tid, src, dst, previous, persist, restoring=False, turns=None, checkpoint=None):
     if not files:
         require(previous is None, "ProjectionConflict")
         yield
@@ -249,7 +330,15 @@ def projections(files, path, tid, src, dst, previous, persist, restoring=False):
         raise Refused("SessionUnsupported")
     publishing = False
     try:
-        target, changes = changes_between(src, dst, tid)
+        if restoring and previous and "turns" in previous:
+            turns = previous["turns"]
+            checkpoint = previous.get("checkpoint")
+        # Validate large rollouts before acquiring SQLite write locks.
+        verified = verify_turn_change(tid, src, dst, turns, previous, checkpoint) if turns is not None else None
+        groups = [] if turns is not None else changes_between(src, dst, tid)
+        size = src.tell()
+        if len(groups) > 1 and restoring:
+            require(previous is not None, "ProjectionConflict")
         saved = {"thread": tid, "databases": sorted(files), "fields": {}}
         if previous is not None:
             require(previous["thread"] == tid and previous["databases"] == sorted(files),
@@ -263,14 +352,43 @@ def projections(files, path, tid, src, dst, previous, persist, restoring=False):
                 c.execute("ATTACH DATABASE ? AS " + alias, (Path(file).as_uri() + "?mode=rw",))
                 c.execute("PRAGMA " + alias + ".synchronous=FULL")
             c.execute("BEGIN IMMEDIATE")
-            first = True
-            if "hist" in files:
-                if restoring and previous is None and legacy_restore(c, tid, dst, target, changes):
-                    first = False
-                else:
-                    first = update_history(c, tid, target, changes, src.tell(), saved)
-            if "summary" in files:
-                update_summary(c, tid, path, target, saved, previous if first else False)
+            if turns is not None:
+                turn_projection(c, files, path, tid, turns, previous, saved, verified)
+                if checkpoint:
+                    saved["checkpoint"] = checkpoint
+                persist(saved)
+                publishing = True
+                yield
+                c.commit()
+                return
+            # A clear can affect several turns. Resolve each item independently,
+            # then adjust all byte offsets once in the original coordinates.
+            entries = []
+            legacy = False
+            prior = previous.get("entries", [previous]) if previous is not None else None
+            require(prior is None or len(prior) == len(groups), "ProjectionConflict")
+            sync_title = ("summary" in files and any(target[0] == "user" for target, _ in groups)
+                          and "/sessions/" in path and turn_title_auto(path, tid))
+            for index, (target, changes) in enumerate(groups):
+                entry = saved if len(groups) == 1 else {"fields": {}}
+                first = True
+                if "hist" in files:
+                    if restoring and previous is None and legacy_restore(c, tid, dst, target, changes):
+                        legacy = True
+                        first = False
+                    else:
+                        first = update_history(c, tid, target, changes, size, entry,
+                                               prior[index] if prior is not None else None)
+                if "summary" in files:
+                    allowed = prior[index] if prior is not None else None
+                    update_summary(c, tid, path, target, entry, allowed if first else False,
+                                   sync_title, known_first=first and "hist" in files)
+                if len(groups) > 1:
+                    entries.append(entry)
+            if entries:
+                saved["entries"] = entries
+            if "hist" in files and not legacy:
+                update_offsets(c, tid, groups, saved, previous, size)
             persist(saved)
             publishing = True
             yield

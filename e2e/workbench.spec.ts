@@ -1,3 +1,4 @@
+import { dragSpectrum } from "./spectrum";
 import { expect, type Page, test } from "@playwright/test";
 import {
   buildSeed,
@@ -130,20 +131,134 @@ test("expanded thinking and tool call survive virtual scrolling", async ({ page 
   await expect(page.getByText("+ const newValue = 2;")).toBeVisible();
 });
 
+test("spectrum follows one reading row and locates grouped cells after virtual scrolling", async ({ page }) => {
+  await openApp(page);
+  const track = page.getByTestId("dna-track");
+  const cells = track.getByRole("button");
+  const current = track.locator('[aria-current="location"]');
+  const row = page.locator("[data-index][data-spectrum-current]");
+  await expect(cells).toHaveCount(60);
+  await expect(current).toHaveCount(1);
+  await expect(row).toHaveAttribute("data-index", "0");
+  await cells.nth(45).click();
+  await expect(row).toHaveAttribute("data-index", "180");
+  await expect(row).toBeInViewport();
+  await expect(cells.nth(45)).toHaveAttribute("data-spectrum-current", "180");
+  await page.locator('[data-index="181"]').hover();
+  await expect(current).toHaveAttribute("data-spectrum-current", "181");
+  await expect(row).toHaveAttribute("data-index", "181");
+  await expect(page.getByTestId("spectrum-position")).toHaveText("#182");
+  await page.mouse.wheel(0, 350);
+  await expect(row).not.toHaveAttribute("data-index", "181");
+  await expect(current).toHaveCount(1);
+  await track.hover();
+  const viewport = page.locator(".overflow-y-auto").filter({ has: row }).last();
+  await viewport.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await expect(row).toHaveAttribute("data-index", "239");
+  await expect(cells.last()).toHaveAttribute("data-spectrum-current", "239");
+  await viewport.evaluate(el => { el.scrollTop = 0; });
+  await expect(row).toHaveAttribute("data-index", "0");
+  await expect(cells.first()).toHaveAttribute("data-spectrum-current", "0");
+  await expect(page.locator("[data-range-action]")).toHaveCount(0);
+});
+
+test("spectrum opens the exact folded reply through role filters and preserves range marks", async ({ page }) => {
+  const seed = buildSeed();
+  const blocks = seed.details["codex::codex-0"].blocks;
+  blocks.splice(2, 0, { ...blocks[1], id: "reply-part-2", editTarget: "codex-0::3", content: "Second reply part" });
+  await openApp(page, seed);
+  await openSession(page, "codex::codex-0", "Question for Codex job 0");
+  const cells = page.getByTestId("dna-track").getByRole("button");
+  const current = page.locator("[data-index][data-spectrum-current]");
+  const followUp = page.getByText("Follow-up for Codex job 0", { exact: true });
+  await followUp.hover();
+  await expect(cells.nth(3)).toHaveAttribute("aria-current", "location");
+  await page.getByRole("button", { name: "User", exact: true }).click();
+  await cells.nth(2).click();
+  await expect(current).toContainText("Second reply part");
+  await expect(cells.nth(2)).toHaveAttribute("aria-current", "location");
+  await expect(page.locator("[data-range-action]")).toHaveCount(0);
+  await dragSpectrum(page, 1, 3);
+  await followUp.hover();
+  await expect(current).toContainText("Follow-up");
+  await expect(page.locator("[data-range-action]")).toHaveCount(3);
+  await expect(cells.nth(3)).toHaveAttribute("aria-current", "location");
+  expect(await mockCalls(page, "session_erase_messages")).toHaveLength(0);
+});
+
+test("spectrum reveals folded replies and cancel restores filters without writing", async ({ page }) => {
+  await openApp(page);
+  await openSession(page, "codex::codex-0", "Question for Codex job 0");
+  const reply = page.getByText("Answer for Codex job 0", { exact: true });
+  await expect(reply).toHaveCount(0);
+  await dragSpectrum(page, 1, 0);
+  const marked = page.locator('[data-range-action="erase"]');
+  await expect(marked).toHaveCount(2);
+  await expect(marked.first()).toContainText("#1 · User");
+  await expect(marked.last()).toContainText("#2 · Assistant");
+  await expect(reply).toBeVisible();
+  await expect(page.getByText("Will erase 2 of 2")).toBeVisible();
+  await page.getByRole("button", { name: "Selected only" }).click();
+  await expect(page.getByText("Follow-up for Codex job 0")).toHaveCount(0);
+  await page.getByRole("button", { name: "Show context" }).click();
+  await expect(page.getByText("Follow-up for Codex job 0")).toBeVisible();
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(reply).toHaveCount(0);
+  await expect(marked).toHaveCount(0);
+  await page.getByRole("button", { name: "User", exact: true }).click();
+  await dragSpectrum(page, 0, 1);
+  await expect(reply).toBeVisible();
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Show GPT reply" })).toHaveCount(0);
+  expect(await mockCalls(page, "session_erase_messages")).toHaveLength(0);
+});
+
+test("spectrum excludes non-editable and empty messages from the submitted list", async ({ page }) => {
+  const seed = buildSeed();
+  const blocks = seed.details["claude::claude-1"].blocks;
+  blocks[1].editable = false;
+  blocks[2].content = " ";
+  await openApp(page, seed);
+  await openSession(page, "claude::claude-1", "Question for Claude task 1");
+  await dragSpectrum(page, 1, 2);
+  const erase = page.getByRole("button", { name: "Erase Selected" });
+  await expect(erase).toBeDisabled();
+  await dragSpectrum(page, 0, 2);
+  await expect(page.getByText("Will erase 1 of 3")).toBeVisible();
+  await expect(page.locator('[data-range-action="skip"]')).toHaveCount(2);
+  await erase.click();
+  await page.getByRole("button", { name: "Confirm" }).click();
+  await expect(page.locator("[data-range-action]")).toHaveCount(0);
+  const erases = await mockCalls(page, "session_erase_messages");
+  expect(erases[0].args.targets).toEqual([
+    { editTarget: "claude-1::0", expectedContent: "Question for Claude task 1" },
+  ]);
+});
+
+test("spectrum reveals all rows of grouped cells in a long virtual list", async ({ page }) => {
+  await openApp(page);
+  await rowOf(page, "claude::claude-0").click();
+  const cells = page.locator('[data-testid="dna-track"] > button');
+  await expect(cells).toHaveCount(60);
+  await dragSpectrum(page, 46, 45);
+  await expect(page.getByText("Selected #181 ~ #188")).toBeVisible();
+  const marked = page.locator("[data-range-action]");
+  await expect(marked.first()).toContainText("#181 ·");
+  await expect(marked.first()).toBeInViewport();
+  await page.getByRole("button", { name: "Selected only" }).click();
+  await expect(marked).toHaveCount(8);
+  await expect(marked.last()).toContainText("#188 ·");
+  await openSession(page, "claude::claude-1", "Question for Claude task 1");
+  await expect(marked).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Show context" })).toHaveCount(0);
+});
+
 test("batch erase sends one backend command and reports the count", async ({ page }) => {
   await openApp(page);
   await openSession(page, "claude::claude-1", "Question for Claude task 1");
 
-  const cells = page.locator('[data-testid="dna-track"] > div');
-  await expect(cells).toHaveCount(3);
-  const firstBox = await cells.nth(0).boundingBox();
-  const lastBox = await cells.nth(2).boundingBox();
-  if (!(firstBox && lastBox)) throw new Error("spectrum cells not laid out");
-  await page.mouse.move(firstBox.x + firstBox.width / 2, firstBox.y + firstBox.height / 2);
-  await page.mouse.down();
-  await page.mouse.move(lastBox.x + lastBox.width / 2, lastBox.y + lastBox.height / 2, { steps: 8 });
-  await page.mouse.up();
-
+  await expect(page.locator('[data-testid="dna-track"] > button')).toHaveCount(3);
+  await dragSpectrum(page, 0, 2);
   await page.getByRole("button", { name: "Erase Selected" }).click();
   await page.getByRole("button", { name: "Confirm" }).click();
   await expect(page.getByText("Cleared noise from 3 messages")).toBeVisible();
@@ -257,6 +372,160 @@ test("Codex readback failure preserves the successful save and clears on selecti
   expect(await mockCalls(page, "session_edit_message")).toHaveLength(1);
 });
 
+test("Codex execution details preserve final parts and independent editing", async ({
+  page,
+}) => {
+  const seed = buildSeed();
+  Object.assign(seed.snapshot.settings as object, { foldCodexReplies: false });
+  const blocks = seed.details["codex::codex-0"].blocks;
+  const progress = {
+    ...blocks[1],
+    id: "p",
+    editTarget: "progress",
+    content: "Inspecting build output",
+    sourceMeta: { phase: "commentary" },
+  };
+  const thinking = {
+    ...progress,
+    id: "thought",
+    role: "thinking" as const,
+    editable: false,
+    editTarget: "",
+    content: "Synthetic reasoning",
+    sourceMeta: {},
+  };
+  const final = {
+    ...blocks[1],
+    sourceMeta: { phase: "final_answer" },
+    toolCalls: [
+      {
+        id: "tc-1",
+        name: "Edit",
+        kind: "edit",
+        status: "completed",
+        input: JSON.stringify({
+          file_path: "src/fixture.ts",
+          old_string: "before",
+          new_string: "after",
+        }),
+        output: "ok",
+        sourceMeta: {},
+      },
+    ],
+  };
+  const continuation = {
+    ...final,
+    id: "end",
+    editTarget: "second-part",
+    content: "Last paragraph",
+    toolCalls: [],
+    sourceMeta: { phase: "final_answer", continuesMessage: true },
+  };
+  blocks.splice(1, 1, progress, thinking, final, continuation);
+  await openApp(page, seed);
+  await openSession(page, "codex::codex-0", blocks[0].content);
+  const details = page.getByRole("button", { name: /Execution details/ });
+  await expect(details).toHaveAttribute("aria-expanded", "false");
+  await expect(details).toContainText("Progress: 1 · Reasoning: 1 · Tools: 1");
+  const step = page.getByText(progress.content, { exact: true });
+  const tool = page.getByText("fixture.ts", { exact: true });
+  await expect(step).toHaveCount(0);
+  await expect(tool).toHaveCount(0);
+  await expect(page.getByText(final.content, { exact: true })).toBeVisible();
+  await expect(
+    page.getByText(continuation.content, { exact: true })
+  ).toBeVisible();
+  await details.click();
+  await expect(step).toBeVisible();
+  await page
+    .locator("[data-index]")
+    .getByRole("button", { name: "Thinking", exact: true })
+    .click();
+  await expect(page.getByText(thinking.content, { exact: true })).toBeVisible();
+  await tool.click();
+  await expect(page.getByText("+ after", { exact: true })).toBeVisible();
+  await details.click();
+  await expect(tool).toHaveCount(0);
+  const search = page
+    .getByPlaceholder("Search sessions...", { exact: true })
+    .last();
+  await search.fill("Inspecting build");
+  await expect(page.locator("[data-index] mark")).toBeVisible();
+  await search.fill("");
+  await expect(step).toHaveCount(0);
+  await details.click();
+  await step.dblclick();
+  await expect(page.locator("textarea")).toHaveValue(progress.content);
+  await page.locator("textarea").fill("Updated progress");
+  await page.getByRole("button", { name: "Save Changes" }).click();
+  await expect(
+    page.getByText("Updated progress", { exact: true })
+  ).toBeVisible();
+  await expect(
+    page.getByText(continuation.content, { exact: true })
+  ).toBeVisible();
+  expect(await mockCalls(page, "session_edit_message")).toMatchObject([
+    {
+      args: {
+        messageId: "progress",
+        expectedContent: progress.content,
+        content: "Updated progress",
+      },
+    },
+  ]);
+});
+
+test("Codex execution details handle legacy parts and interrupted turns", async ({
+  page,
+}) => {
+  const seed = buildSeed();
+  Object.assign(seed.snapshot.settings as object, { foldCodexReplies: false });
+  const blocks = seed.details["codex::codex-0"].blocks;
+  const template = blocks[1];
+  blocks.splice(
+    1,
+    1,
+    {
+      ...template,
+      id: "interrupted",
+      content: "Work in progress",
+      sourceMeta: { phase: "commentary", endsTurn: true },
+    },
+    {
+      ...template,
+      id: "mid",
+      content: "Checking output",
+      sourceMeta: { startsTurn: true },
+    },
+    template,
+    {
+      ...template,
+      id: "more",
+      content: "More results",
+      sourceMeta: { continuesMessage: true },
+    }
+  );
+  await openApp(page, seed);
+  await openSession(page, "codex::codex-0", blocks[0].content);
+  const details = page.getByRole("button", { name: /Execution details/ });
+  await expect(details).toHaveCount(2);
+  await expect(page.getByText("Work in progress", { exact: true })).toHaveCount(
+    0
+  );
+  await expect(page.getByText("Checking output", { exact: true })).toHaveCount(
+    0
+  );
+  await expect(page.getByText(template.content, { exact: true })).toBeVisible();
+  await expect(page.getByText("More results", { exact: true })).toBeVisible();
+  await details.first().click();
+  await expect(
+    page.getByText("Work in progress", { exact: true })
+  ).toBeVisible();
+  await expect(page.getByText("Checking output", { exact: true })).toHaveCount(
+    0
+  );
+});
+
 test("Codex replies start expanded when requested and can still fold individually", async ({page}) => {
   const seed = buildSeed();
   Object.assign(seed.snapshot.settings as object, {foldCodexReplies:false});
@@ -356,6 +625,208 @@ test("local Codex Zstd stays read-only across selection and reply expansion", as
   await openSession(page, "codex::codex-1", "Question for Codex job 1");
   await page.getByText("Question for Codex job 1", {exact:true}).dblclick();
   await expect(page.locator("textarea")).toBeVisible();
+  expect(await mockCalls(page, "session_edit_message")).toHaveLength(0);
+});
+
+test("covered turns bind token approval to one selection and never submit on cancellation", async ({ page }) => {
+  const seed = buildSeed();
+  seed.replayBytes = 9000;
+  await openApp(page, seed);
+  await openSession(page, "codex::codex-0", "Question for Codex job 0");
+  const dialog = page.getByRole("dialog");
+  const open = async () => {
+    await dragSpectrum(page, 0, 1);
+    await page.getByRole("button", { name: "Delete selected turns" }).click();
+    await dialog.getByRole("checkbox").first().check();
+  };
+  const submit = dialog.getByRole("button", {name: "Confirm compaction, backup and deletion"});
+  const allow = dialog.getByRole("checkbox", {name: /Allow token use/});
+  await open();
+  await expect(dialog).toContainText("Remove 2 affected summaries");
+  await expect(submit).toBeDisabled();
+  await allow.check();
+  await expect(submit).toBeEnabled();
+  await dialog.getByRole("checkbox").nth(1).uncheck();
+  await expect(allow).not.toBeChecked();
+  await expect(submit).toBeDisabled();
+  await allow.check();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  expect(await mockCalls(page, "session_delete_turns")).toHaveLength(0);
+  await open();
+  await expect(allow).not.toBeChecked();
+  await allow.check();
+  await submit.click();
+  await expect(dialog).toHaveCount(0);
+  expect(await mockCalls(page, "session_delete_turns")).toMatchObject([
+    {args: {recompact: true, turns:[0,1], digest: "c".repeat(64)}}
+  ]);
+});
+
+for (const size of [4000, 50000, 500000]) {
+  test("covered turn replay budget " + size, async ({page}) => {
+    const seed = buildSeed();
+    seed.replayBytes = size;
+    await openApp(page, seed);
+    await openSession(page, "codex::codex-0", "Question for Codex job 0");
+    await dragSpectrum(page, 0, 1);
+    await page.getByRole("button", { name: "Delete selected turns" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("checkbox").first().check();
+    const save = dialog.getByRole("button", {name:"Back up and delete turns"});
+    if (size > 480000) {
+      await expect(dialog).toContainText("Beyond the segmented");
+      await expect(save).toBeDisabled();
+      return;
+    }
+    if (size > 30000) {
+      await expect(dialog).toContainText("up to 24 compaction passes");
+      const submit = dialog.getByRole("button", {name: "Confirm compaction, backup and deletion"});
+      await expect(submit).toBeDisabled();
+      await dialog.getByRole("checkbox", {name: "Allow token use"}).check();
+      await submit.click();
+      await expect(dialog).toHaveCount(0);
+      expect((await mockCalls(page,"session_delete_turns"))[0].args.recompact).toBe(true);
+      return;
+    }
+    await expect(dialog).toContainText("No model call");
+    await save.click();
+    await expect(dialog).toHaveCount(0);
+    expect((await mockCalls(page,"session_delete_turns"))[0].args.recompact).toBeUndefined();
+  });
+}
+
+test("whole turns expand spectrum selection, allow empty turns and expose undo", async ({ page }) => {
+  await openApp(page, buildSeed());
+  await openSession(page, "codex::codex-0", "Question for Codex job 0");
+  await dragSpectrum(page, 0, 1);
+  await page.getByRole("button", { name: "Delete selected turns" }).click();
+  const dialog = page.getByRole("dialog");
+  const choices = dialog.getByRole("checkbox");
+  await expect(choices.first()).toBeDisabled();
+  await expect(choices.nth(1)).toBeChecked();
+  await dialog.getByText("Empty prompt").click();
+  await dialog.getByRole("button", { name: "Back up and delete turns" }).click();
+  await expect(dialog).toHaveCount(0);
+  const writes = await mockCalls(page, "session_delete_turns");
+  expect(writes).toHaveLength(1);
+  expect(writes[0].args).toMatchObject({ digest: "c".repeat(64), turns: [1, 2] });
+  await page.getByTitle("Edit Log (1)").click();
+  await expect(page.getByRole("button", { name: "Restore", exact: true })).toBeEnabled();
+});
+
+test("large Zstd keeps whole turns available without exposing inline edits", async ({ page }) => {
+  const seed = buildSeed();
+  const key = "C:/demo/sessions/large.jsonl";
+  Object.assign(seed.sessions.codex[0], { sessionKey: key, sourceLabel: "Zstd", editable: true });
+  const detail = seed.details["codex::codex-0"];
+  detail.sessionKey = key;
+  for (const block of detail.blocks) {
+    block.editable = false;
+    block.editTarget = "";
+    block.sourceMeta = { compressed: true, displayLimited: true };
+  }
+  seed.details[`codex::${key}`] = detail;
+  await openApp(page, seed);
+  await openSession(page, "codex::C:/demo/sessions/large.jsonl", "Question for Codex job 0");
+  await expect(page.getByText("Zstd · Turn management available")).toBeVisible();
+  await expect(page.getByText("Only some messages are shown", { exact: false })).toBeVisible();
+  await page.getByRole("button", { name: "Manage turns" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("checkbox")).toHaveCount(3);
+  await dialog.getByText("Empty prompt").click();
+  await dialog.getByRole("button", { name: "Back up and delete turns" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect((await mockCalls(page, "session_delete_turns"))[0].args).toMatchObject({ turns: [2] });
+});
+
+for (const packed of [false, true]) test((packed ? "Zstd" : "Plain") + " selection has one batch command and a grouped undo", async ({ page }) => {
+  const seed = buildSeed();
+  const key = packed ? "mf-lab:observatory.jsonl.zst" : "example.jsonl";
+  Object.assign(seed.sessions.codex[0], { sessionKey: key, sourceLabel: packed ? "Zstd" : "", editable: true });
+  const detail = seed.details["codex::codex-0"];
+  detail.sessionKey = key;
+  for (const [index, block] of detail.blocks.entries()) {
+    block.editTarget = packed ? `${key}::zst:${"a".repeat(64)}::${index}` : `${key}::${index}::0::text`;
+    block.sourceMeta = { compressed: packed };
+  }
+  seed.details[`codex::${key}`] = detail;
+  await openApp(page, seed);
+  const question = "Question for Codex job 0";
+  await openSession(page, `codex::${key}`, question);
+  await expect(page.getByText("Zstd · Read-only", { exact: true })).toHaveCount(0);
+  await dragSpectrum(page, 0, 1);
+  await page.getByRole("button", { name: "Erase Selected" }).click();
+  await page.getByRole("button", { name: "Confirm" }).click();
+  await page.getByTitle("Edit Log (1)").click();
+  await expect(page.getByText("Batch erase · 2 messages")).toBeVisible();
+  expect(await mockCalls(page, "session_erase_messages")).toHaveLength(1);
+  await page.getByRole("button", { name: "Restore", exact: true }).click();
+  await expect(page.getByText("Restore the entire batch", { exact: false })).toBeVisible();
+  await page.getByRole("button", { name: "Confirm" }).click();
+  await expect(page.getByText(question, { exact: true })).toBeVisible();
+  expect(await mockCalls(page, "session_restore_message")).toHaveLength(1);
+});
+
+test("editable local Zstd saves, refreshes its version and restores and enables range erasure", async ({ page }) => {
+  const seed = buildSeed();
+  const key = "mf-lab:observatory.jsonl.zst";
+  Object.assign(seed.sessions.codex[0], { sessionKey: key, sourceLabel: "Zstd", editable: true });
+  const detail = seed.details["codex::codex-0"];
+  detail.sessionKey = key;
+  for (const [index, block] of detail.blocks.entries()) {
+    block.editTarget = `${key}::zst:${"a".repeat(64)}::${index}`;
+    block.sourceMeta = { compressed: true };
+  }
+  seed.details[`codex::${key}`] = detail;
+  await openApp(page, seed);
+  const question = "Question for Codex job 0";
+  await openSession(page, `codex::${key}`, question);
+  await expect(page.getByText("Zstd · Read-only", { exact: true })).toHaveCount(0);
+  await expect(page.getByTitle("Erase", { exact: true })).toHaveCount(0);
+  await dragSpectrum(page, 0, 1);
+  await expect(page.locator('[data-range-action="erase"]')).toHaveCount(2);
+  await expect(page.getByRole("button", { name: "Erase Selected" })).toBeEnabled();
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.getByText(question, { exact: true }).dblclick();
+  await page.locator("textarea").fill("星空观察");
+  await page.getByRole("button", { name: "Save Changes" }).click();
+  await expect(page.getByText("星空观察", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Revert", exact: true }).click();
+  await page.getByRole("button", { name: "Confirm" }).click();
+  await expect(page.getByText(question, { exact: true })).toBeVisible();
+  expect(await mockCalls(page, "session_restore_message")).toHaveLength(1);
+  expect(await mockCalls(page, "session_erase_messages")).toHaveLength(0);
+});
+
+test("local compressed tab upgrades to one logical key and only exports a copy", async ({ page }) => {
+  const seed = buildSeed();
+  seed.snapshot.isolated = true;
+  const key = "C:/demo/sessions/a.jsonl";
+  Object.assign(seed.sessions.codex[0], { sessionKey: key, sourceLabel: "Zstd", editable: false });
+  const detail = seed.details["codex::codex-0"];
+  detail.sessionKey = key;
+  for (const block of detail.blocks) {
+    block.editable = false;
+    block.editTarget = "";
+    block.sourceMeta = { compressed: true };
+  }
+  seed.details[`codex::${key}`] = detail;
+  await page.addInitScript((key) => {
+    const tab = { platform: "codex", sessionKey: key, title: "Atlas" };
+    localStorage.setItem("memory-forge.open-tabs", JSON.stringify([
+      tab, { ...tab, pinned: true, sessionKey: `${key}.zst` },
+    ]));
+    localStorage.setItem("memory-forge.active-tab", `codex::${key}.zst`);
+  }, key);
+  await openApp(page, seed);
+  await expect(page.getByText("Zstd · Read-only", { exact: true })).toBeVisible();
+  await expect(page.locator("footer")).toContainText("Read-only");
+  const tabs = await page.evaluate(() => JSON.parse(localStorage.getItem("memory-forge.open-tabs") ?? "[]"));
+  expect(tabs).toMatchObject([{ sessionKey: key, pinned: true }]);
+  await page.getByRole("button", { name: "Export a plain JSONL copy" }).click();
+  await expect.poll(async () => (await mockCalls(page, "codex_export_copy")).length).toBe(1);
+  expect(await mockCalls(page, "session_export_raw_jsonl")).toHaveLength(0);
   expect(await mockCalls(page, "session_edit_message")).toHaveLength(0);
 });
 
@@ -493,4 +964,31 @@ test("overflowing tabs get arrows, an all-tabs list and keyboard switching", asy
   await expect(page.getByText("Question for Codex job 2", { exact: true })).toBeVisible();
   await page.keyboard.press("Control+Tab");
   await expect(page.getByText("Question for Codex job 3", { exact: true })).toBeVisible();
+});
+
+test("empty sessions are hidden until the user asks to see them", async ({ page }) => {
+  const seed = buildSeed();
+  const template = seed.sessions.claude[0];
+  for (const key of ["claude-empty-a", "claude-empty-b"]) {
+    seed.sessions.claude.push({
+      ...template,
+      sessionKey: key,
+      sessionId: key,
+      displayTitle: `Stub ${key}`,
+      preview: "",
+      empty: true,
+    });
+  }
+  await openApp(page, seed);
+
+  await expect(rowOf(page, "claude::claude-empty-a")).toHaveCount(0);
+  await expect(page.getByText("2 empty sessions hidden")).toBeVisible();
+
+  await page.getByRole("button", { name: "Show", exact: true }).click();
+  await expect(rowOf(page, "claude::claude-empty-a")).toBeVisible();
+  await expect(rowOf(page, "claude::claude-empty-b")).toBeVisible();
+  await expect(page.getByText("2 empty sessions hidden")).toHaveCount(0);
+
+  const saves = await mockCalls(page, "app_settings_set");
+  expect(saves.at(-1)?.args).toMatchObject({ patch: { hideEmptySessions: false } });
 });

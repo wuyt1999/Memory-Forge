@@ -72,7 +72,7 @@ impl Drop for Process {
     }
 }
 
-async fn exchange(child: &mut Child, action: &Action) -> Result<Reply> {
+async fn exchange(child: &mut Child, action: &Action, progress: super::Progress) -> Result<Reply> {
     let protocol = "SSH_WORKER_PROTOCOL";
     let closed = "SSH_WORKER_CLOSED";
     let input = child.stdin.as_mut().ok_or(closed)?;
@@ -86,7 +86,41 @@ async fn exchange(child: &mut Child, action: &Action) -> Result<Reply> {
         .await
         .map_err(|_| closed)?;
     input.write_all(&bytes).await.map_err(|_| closed)?;
-    let size = output.read_u32().await.map_err(|_| closed)? as usize;
+    let writing = matches!(
+        action,
+        Action::Edit { .. } | Action::Restore { .. } | Action::DeleteTurns { .. }
+    );
+    read_reply(output, writing, |stage| {
+        if let Some(channel) = &progress {
+            // The view may be gone. Still finish reading the receipt.
+            let _ = channel.send(stage.to_owned());
+        }
+    })
+    .await
+}
+
+async fn read_reply(
+    output: &mut (impl tokio::io::AsyncRead + Unpin),
+    writing: bool,
+    mut progress: impl FnMut(&str),
+) -> Result<Reply> {
+    let protocol = "SSH_WORKER_PROTOCOL";
+    let closed = "SSH_WORKER_CLOSED";
+    let mut remaining = super::protocol::STAGES.len();
+    let size = loop {
+        let frame = output.read_u32().await.map_err(|_| closed)?;
+        let Some(index) = frame.checked_sub(super::protocol::PROGRESS) else {
+            break frame as usize;
+        };
+        if remaining == 0 || !writing {
+            return Err(protocol);
+        }
+        remaining -= 1;
+        let stage = super::protocol::STAGES
+            .get(index as usize)
+            .ok_or(protocol)?;
+        progress(stage);
+    };
     if size == 0 || size > MAX_REPLY {
         return Err(protocol);
     }
@@ -101,7 +135,7 @@ pub(super) async fn run(
     mut requests: mpsc::Receiver<Job>,
     #[cfg(test)] fixture: Option<&'static str>,
 ) {
-    let Some((first, reply)) = requests.recv().await else {
+    let Some((first, reply, progress)) = requests.recv().await else {
         return;
     };
     if cfg!(feature = "ssh-live") && !dynamic.as_ref().is_some_and(|plan| plan.live_only()) {
@@ -174,22 +208,27 @@ pub(super) async fn run(
             return;
         }
     }
-    let mut job = (first, reply);
+    let mut job = (first, reply, progress);
     loop {
-        let (action, tx) = job;
+        let (action, tx, progress) = job;
         if tx.is_closed() {
             break;
         }
         let seconds = if matches!(action, Action::Connect { .. } | Action::Test { .. }) {
             20
-        } else if matches!(action, Action::Edit { release: true, .. }) {
+        } else if matches!(action, Action::DeleteTurns { recompact: true, .. }) {
+            750
+        } else if matches!(
+            action,
+            Action::Edit { release: true, .. } | Action::DeleteTurns { release: true, .. }
+        ) {
             180
         } else {
             130
         };
         let result = timeout(
             Duration::from_secs(seconds),
-            exchange(process.0.as_mut().unwrap(), &action),
+            exchange(process.0.as_mut().unwrap(), &action, progress),
         )
         .await
         .unwrap_or(Err("SSH_WORKER_TIMEOUT"));
@@ -207,6 +246,35 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_is_bounded_write_only_and_never_finishes_a_request() {
+        tauri::async_runtime::block_on(async {
+            use super::super::protocol::{PROGRESS, STAGES};
+            let mut stream = PROGRESS.to_be_bytes().to_vec();
+            assert!(read_reply(&mut &stream[..], true, |_| {}).await.is_err());
+            assert!(read_reply(&mut &stream[..], false, |_| panic!())
+                .await
+                .is_err());
+            let mut invalid = u32::MAX.to_be_bytes().to_vec();
+            let mut overflow = stream.repeat(STAGES.len() + 1);
+            let receipt = br#"{"phase":"ready","error":null,"data":{}}"#;
+            for buf in [&mut stream, &mut invalid, &mut overflow] {
+                buf.extend_from_slice(&(receipt.len() as u32).to_be_bytes());
+                buf.extend_from_slice(receipt);
+            }
+            let mut stages = Vec::new();
+            let reply = read_reply(&mut &stream[..], true, |s| stages.push(s.to_owned()))
+                .await
+                .unwrap();
+            assert_eq!(stages, ["checking"]);
+            assert_eq!(reply.phase, "ready");
+            for bad in [invalid, overflow] {
+                let err = read_reply(&mut &bad[..], true, |_| {}).await.unwrap_err();
+                assert_eq!(err, "SSH_WORKER_PROTOCOL");
+            }
+        });
+    }
 
     #[test]
     fn corrupt_cached_image_is_not_executed_or_overwritten() {

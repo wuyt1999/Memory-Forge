@@ -1,4 +1,4 @@
-//! Personal builds use a positive, Codex-only grant. A missing grant is SSH-only.
+//! Explicit Codex grants for personal builds and the isolated Dev local source.
 use crate::{
     database::{self, DbState},
     lab,
@@ -34,8 +34,24 @@ pub struct Status {
     pub(crate) writable: bool,
 }
 
+// Only an absent preference gets a default. In particular, a stored
+// {home: null} means the user explicitly chose SSH only.
+pub(crate) fn default_local(settings: &mut AppSettings, home: &Path) {
+    if settings.local_access.is_some() {
+        return;
+    }
+    let Some(path) = home.to_str().filter(|path| validate(path).is_ok()) else {
+        return;
+    };
+    settings.local_access = Some(Grant {
+        home: Some(path.to_owned()),
+        writable: true,
+    });
+}
+
 // Never run the package smoke test against the operator's profile. These
 // checks only attest to the normal Windows paths, they do not redirect them.
+#[cfg(feature = "personal")]
 pub fn startup_check() -> bool {
     if std::env::args_os().nth(1).as_deref()
         != Some(std::ffi::OsStr::new("--verify-personal-startup"))
@@ -52,8 +68,8 @@ pub fn startup_check() -> bool {
     let user = root.join("profile");
     let roaming = user.join("AppData/Roaming");
     // FOLDERID_Profile stays tied to the signed-in account on Windows.
-    // Only the suggested path uses it. Verify actual application storage and
-    // reject any sandbox settings that could authorize local conversations.
+    // Never resolve the default Codex directory during this smoke test.
+    // Verify storage and refuse sandbox settings that enable local access.
     assert_eq!(
         std::env::var_os("USERPROFILE").as_deref(),
         Some(user.as_os_str())
@@ -81,6 +97,7 @@ pub fn startup_check() -> bool {
     true
 }
 
+#[cfg(feature = "personal")]
 pub fn verify(config: &tauri::Config) -> Result<(), String> {
     if config.identifier != "io.yutian.memoryforge"
         || config.product_name.as_deref() != Some("Memory Forge")
@@ -133,6 +150,7 @@ pub fn configure(settings: &mut AppSettings) {
         reduce_motion: settings.reduce_motion,
         fold_codex_replies: settings.fold_codex_replies,
         hide_untitled_remote: settings.hide_untitled_remote,
+        hide_empty_sessions: settings.hide_empty_sessions,
         close_to_tray_on_close: false,
         visible_platforms: vec!["codex".into()],
         navigation_items: Some(vec!["codex".into()]),
@@ -162,27 +180,74 @@ pub fn require_root(settings: &AppSettings, platform: &str) -> Result<(), String
     validate(home)
 }
 
-pub fn snapshot(settings: &AppSettings, mut sources: Vec<SourceInfo>) -> (Status, Vec<SourceInfo>) {
+fn status(settings: &AppSettings) -> Status {
     let grant = settings.local_access.as_ref();
     let available = require_root(settings, "codex").is_ok();
     let writable = available && grant.is_some_and(|g| g.writable);
+    Status {
+        configured: grant.is_some(),
+        suggested: dirs::home_dir()
+            .map(|p| p.join(".codex").display().to_string())
+            .unwrap_or_default(),
+        home: grant.and_then(|g| g.home.clone()),
+        available,
+        writable,
+    }
+}
+
+#[cfg(feature = "personal")]
+pub fn snapshot(settings: &AppSettings, mut sources: Vec<SourceInfo>) -> (Status, Vec<SourceInfo>) {
+    let access = status(settings);
     for local in sources.iter_mut().filter(|s| s.id == "local") {
-        local.can_edit = writable;
-        local.can_manage_metadata = available;
+        local.can_edit = access.writable;
+        local.can_manage_metadata = access.available;
         local.local_tools = false;
     }
-    (
-        Status {
-            configured: grant.is_some(),
-            suggested: dirs::home_dir()
-                .map(|p| p.join(".codex").display().to_string())
-                .unwrap_or_default(),
-            home: grant.and_then(|g| g.home.clone()),
-            available,
-            writable,
-        },
-        sources,
-    )
+    (access, sources)
+}
+
+#[cfg(feature = "ssh-lab")]
+pub const DEV_LOCAL: &str = "dev-local";
+
+// Only an explicit sourceId can reach this view. Never repoint the lab itself.
+#[cfg(feature = "ssh-lab")]
+pub fn dev_settings(saved: &AppSettings, data_dir: &Path) -> Result<AppSettings, String> {
+    let fixture = saved.lab.as_ref().filter(|lab| lab.mock_info.is_none()).ok_or(DENIED)?;
+    let mut scoped = saved.clone();
+    configure(&mut scoped);
+    scoped.revoked = saved.revoked.clone();
+    require_root(&scoped, "codex")?;
+    let home = Path::new(scoped.codex_home.as_deref().ok_or(DENIED)?)
+        .canonicalize().map_err(|_| INVALID)?;
+    for protected in [fixture.home.as_path(), data_dir] {
+        let root = protected.canonicalize().map_err(|_| INVALID)?;
+        if home.starts_with(&root) || root.starts_with(&home) {
+            return Err(DENIED.into());
+        }
+    }
+    scoped.dev_backup = Some(data_dir.join("local-codex-backups"));
+    Ok(scoped)
+}
+
+#[cfg(feature = "ssh-lab")]
+pub fn dev_snapshot(saved: &AppSettings, mut sources: Vec<SourceInfo>, data_dir: &Path)
+    -> (Status, Vec<SourceInfo>)
+{
+    let scoped = dev_settings(saved, data_dir).unwrap_or_else(|_| AppSettings {
+        local_access: saved.local_access.clone(),
+        ..Default::default()
+    });
+    let access = status(&scoped);
+    sources.insert(0, SourceInfo {
+        id: DEV_LOCAL.into(),
+        kind: "local",
+        label: String::new(),
+        can_browse: access.available,
+        can_manage_metadata: access.available,
+        can_edit: access.writable,
+        local_tools: false,
+    });
+    (access, sources)
 }
 
 #[tauri::command]
@@ -204,7 +269,16 @@ pub async fn personal_access(
     let mut saved = shared.settings.lock().map_err(|_| DENIED)?;
     let mut next = saved.clone();
     next.local_access = Some(grant);
+    #[cfg(feature = "personal")]
     configure(&mut next);
+    #[cfg(feature = "ssh-lab")]
+    {
+        let data_dir = settings::ensure_data_dir(&app)?;
+        if next.local_access.as_ref().is_some_and(|g| g.home.is_some()) {
+            dev_settings(&next, &data_dir)?;
+        }
+        next.revoked = Default::default();
+    }
     settings::persist_settings(&app, &next)?;
     // Existing jobs hold a clone of the previous grant, including its cancellation flag.
     saved.revoked.store(true, Ordering::Release);
@@ -218,6 +292,10 @@ pub fn regular(path: &Path) -> bool {
 }
 
 pub fn check_record(home: &Path, path: &Path, edit: bool) -> Result<(), String> {
+    record_path(home, path, edit).map(|_| ())
+}
+
+pub fn record_path(home: &Path, path: &Path, edit: bool) -> Result<PathBuf, String> {
     let root = home.canonicalize().map_err(|_| INVALID)?;
     let active = root.join("sessions");
     let archive = root.join("archived_sessions");
@@ -242,6 +320,7 @@ pub fn check_record(home: &Path, path: &Path, edit: bool) -> Result<(), String> 
             directory(&cursor)?;
         }
     }
+    let cursor = crate::platforms::codex::recording_path(&cursor, edit);
     let real = cursor.canonicalize().map_err(|_| INVALID)?;
     if !(real.starts_with(&active) || (!edit && real.starts_with(&archive)))
         || !regular(&real)
@@ -249,7 +328,7 @@ pub fn check_record(home: &Path, path: &Path, edit: bool) -> Result<(), String> 
     {
         return Err(DENIED.into());
     }
-    Ok(())
+    Ok(cursor)
 }
 
 #[derive(Default)]
@@ -288,6 +367,9 @@ impl Catalog {
             return Err(DENIED.into());
         }
         if require_root(settings, "codex").is_err() {
+            if cfg!(feature = "ssh-lab") {
+                return Err(DENIED.into());
+            }
             if matches!(command, "session_list" | "dashboard_summary") {
                 settings.codex_home = None;
                 settings.visible_platforms.clear();
@@ -300,13 +382,17 @@ impl Catalog {
             "dashboard_summary"
             | "session_list"
             | "session_detail"
+            | "codex_export_copy"
             | "session_edit_log"
             | "session_set_alias"
             | "session_toggle_flag"
             | "session_batch_set_flag" => false,
+            "session_local_probe" if cfg!(all(windows, any(feature = "ssh-lab", feature = "personal"))) => true,
             "session_edit_message"
             | "session_restore_message"
             | "session_erase_messages"
+            | "session_turn_plan"
+            | "session_delete_turns"
             | "session_delete_edit_log"
             | "session_clear_edit_logs" => true,
             _ => return Err(DENIED.into()),
@@ -320,17 +406,34 @@ impl Catalog {
                 .into_iter()
                 .flatten(),
         ) {
-            check_record(
-                Path::new(home),
-                Path::new(key.as_str().ok_or(DENIED)?),
-                edit,
-            )?;
+            let key = Path::new(key.as_str().ok_or(DENIED)?);
+            // The write grant was checked above. The service validates the
+            // versioned target again, including on restore from the local log.
+            let versioned = |value: &serde_json::Value| {
+                value.as_str().is_some_and(crate::platforms::codex::packed_write::is_target)
+            };
+            let packed = match command {
+                "session_local_probe" | "session_restore_message" | "session_turn_plan" | "session_delete_turns" => true,
+                "session_edit_message" => versioned(&args["messageId"]),
+                "session_erase_messages" => args["targets"].as_array().is_some_and(|rows| {
+                    !rows.is_empty() && rows.iter().all(|row| versioned(&row["editTarget"]))
+                }),
+                _ => false,
+            };
+            if packed {
+                let actual = record_path(Path::new(home), key, false)?;
+                if !actual.starts_with(Path::new(home).canonicalize().map_err(|_| DENIED)?.join("sessions")) {
+                    return Err(DENIED.into());
+                }
+            } else {
+                check_record(Path::new(home), key, edit)?;
+            }
         }
         self.open(&base, home)
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "personal"))]
 mod tests {
     use super::*;
     use std::fs;
@@ -353,6 +456,29 @@ mod tests {
 
     fn profile(name: &str) -> PathBuf {
         PathBuf::from(env!("MF_CANDIDATE_ROOT")).join(name)
+    }
+
+    #[test]
+    fn personal_default_folder_respects_saved_choices() {
+        let home = profile("default");
+        let mut settings = AppSettings::default();
+        default_local(&mut settings, &home);
+        assert!(settings.local_access.is_none());
+        fs::create_dir_all(home.join("sessions")).unwrap();
+        default_local(&mut settings, &home);
+        configure(&mut settings);
+        assert!(status(&settings).writable);
+        assert_eq!(settings.codex_home.as_deref(), home.to_str());
+        for path in [None, Some(profile("unavailable").display().to_string())] {
+            settings.local_access = Some(Grant {
+                home: path.clone(),
+                writable: false,
+            });
+            default_local(&mut settings, &home);
+            configure(&mut settings);
+            assert_eq!(status(&settings).home, path);
+            assert!(!status(&settings).available);
+        }
     }
 
     #[test]
@@ -457,7 +583,18 @@ mod tests {
                 .blocks[0]
                 .editable
         );
+        let logical = encode_path_key(&packed).trim_end_matches(".zst").to_owned();
+        let read = serde_json::json!({"platform":"codex", "sessionKey":logical});
+        catalog.resolve("codex_export_copy", &read, &mut settings, base.clone()).unwrap();
+        let copy = root.join("copy.jsonl");
+        crate::session_transfer::export_raw_jsonl(&settings, "codex", &logical, copy.to_str().unwrap()).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), original);
+        assert!(service::session_detail(&db,&settings,"codex",&logical).unwrap().blocks.iter().all(|b|!b.editable));
+        assert!(catalog.resolve("session_local_probe", &args, &mut settings, base.clone()).is_err());
         settings.local_access.as_mut().unwrap().writable = true;
+        #[cfg(windows)]
+        assert!(catalog.resolve("session_local_probe", &args, &mut settings, base.clone()).is_ok());
+        assert!(catalog.resolve("session_edit_message", &read, &mut settings, base.clone()).is_err());
         let db = catalog
             .resolve("session_edit_message", &args, &mut settings, base.clone())
             .unwrap();
@@ -499,6 +636,17 @@ mod tests {
         }
         assert_eq!(fs::read(&file).unwrap(), original);
         assert_eq!(fs::read_dir(&backup).unwrap().count(), 4);
+        let bytes = fs::read(&packed).unwrap();
+        let block = &service::session_detail(&db, &settings, "codex", &logical).unwrap().blocks[0];
+        assert!(block.editable);
+        let request = serde_json::json!({"platform":"codex","sessionKey":logical,"messageId":block.edit_target});
+        catalog.resolve("session_edit_message", &request, &mut settings, base.clone()).unwrap();
+        service::session_edit_message(&db,&settings,"codex",&block.edit_target,"updated",&logical,Some(&block.content)).unwrap();
+        let logs = service::session_edit_log(&db,"codex",&logical).unwrap();
+        catalog.resolve("session_restore_message", &read, &mut settings, base.clone()).unwrap();
+        service::session_restore_message(&db,&settings,"codex",logs[0].id,&logical).unwrap();
+        assert_eq!(fs::read(&packed).unwrap(),bytes);
+        assert_eq!(fs::read_dir(&backup).unwrap().count(),6);
         for other in &others {
             assert_eq!(
                 fs::read_to_string(other.join("settings.json")).unwrap(),

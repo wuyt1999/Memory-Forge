@@ -19,13 +19,14 @@ import {
 } from "@/components/ui/dialog";
 import { useDesktop } from "@/features/desktop/provider";
 import type { SessionDetail, TimelineBlock } from "@/features/desktop/types";
-import { type RemoteChange, remoteError } from "./remote-lab";
+import { type RemoteChange, remoteError, turnLimit } from "./remote-lab";
 import {
   eligibleMessage,
   type RemoteActions,
   withinLimit,
 } from "./remote-message-actions";
-import { beginWrite, ReleaseProgress } from "./write-recovery";
+import { ReleaseProgress } from "./write-recovery";
+import { beginWrite, useWriting } from "./write-state";
 import { useWriteProbe } from "./remote-write-probe";
 
 export interface LastWrite {
@@ -64,10 +65,37 @@ function compareVersion(last: LastWrite, current: Receipt) {
   return current.backups.includes(last.before) ? undefined : "write.backups";
 }
 
+const invalidRowPattern = /^InvalidRecordingAt\(([1-9]\d{0,9})\)$/;
+
+function invalidLine(code: unknown) {
+  if (typeof code !== "string") {
+    return undefined;
+  }
+  return invalidRowPattern.exec(code)?.[1];
+}
+
 function uncertainWrite(code: unknown) {
+  if (invalidLine(code) || turnLimit(code)) {
+    return false;
+  }
   return ![
     "WritePending",
     "WriteStorage",
+    "TurnBoundary",
+    "ReplayLimit",
+    "RecompactFailed",
+    "ReplayOpaque",
+    "ReplaySegment",
+    "ReplayEnvironment",
+    "ReplayTimeout",
+    "ReplayRequest",
+    "ReplaySummary",
+    "ReplayNativeResult",
+    "TurnSchema",
+    "TurnRealtime",
+    "TurnCoordinates",
+    "ZstdLimit",
+    "ZstdUnavailable",
     "SessionOwner",
     "DirectoryMode",
     "FileMode",
@@ -94,24 +122,28 @@ async function verifiedWrite(
   source: string,
   thread: string,
   change: RemoteChange,
-  submit: () => Promise<Receipt>
+  title: string,
+  t: ReturnType<typeof useDesktop>["t"],
+  submit: (signal: AbortSignal, progress: (name: string) => void) => Promise<Receipt>
 ) {
-  const finish = beginWrite(source, thread, change);
-  let confirmed = false;
+  const job = beginWrite(source, thread, change, title);
   try {
-    const result = await submit();
+    // View cleanup cancels view updates only. A submitted write belongs
+    // to the connection until we receive a verified receipt or an error.
+    const result = await submit(new AbortController().signal, job.progress);
     validateProof(change, result);
-    confirmed = true;
+    job.finish(true);
     return result;
   } catch (error) {
-    confirmed = !writeFailure(error).uncertain;
+    const { uncertain } = writeFailure(error);
+    job.finish(!uncertain, writeMessage(t, error, uncertain));
     throw error;
-  } finally {
-    finish(confirmed);
   }
 }
 
 interface Draft {
+  digest?: string;
+  recheck?: boolean;
   block: TimelineBlock;
   blocked?: boolean;
   content: { current: string };
@@ -120,6 +152,26 @@ interface Draft {
 
 function errorCode(err: unknown) {
   return err instanceof Error ? err.message : err;
+}
+
+function writeMessage(
+  t: ReturnType<typeof useDesktop>["t"],
+  err: unknown,
+  uncertain = false
+) {
+  const limit = turnLimit(err);
+  if (limit) {
+    return t(limit.key, { count: limit.count });
+  }
+  const line = invalidLine(errorCode(err));
+  if (line) {
+    return t("remote.invalidLine", { line });
+  }
+  const key = remoteError(err);
+  if (uncertain && key !== "remote.ProjectionPending" && key !== "remote.ReleasePending") {
+    return t("write.unknown");
+  }
+  return t(key);
 }
 
 function writeFailure(err: unknown) {
@@ -155,7 +207,7 @@ export function RemoteIntegrity({
   const {
     remote,
     dispatch,
-    state: { sessionDetail, selectedSessionKey, sessions },
+    state: { sessionDetail, selectedSessionKey },
     t,
   } = useDesktop();
   const [busy, setBusy] = useState(false);
@@ -164,19 +216,21 @@ export function RemoteIntegrity({
   const pending = useRef<AbortController | null>(null);
   useEffect(() => () => pending.current?.abort(), []);
   const ticket = remote.state.ticket;
-  const [selection, setSelection] = useState<TimelineBlock>();
+  const [selection, setSelection] = useState<TimelineBlock[]>();
   const key = selectedSessionKey;
   const available =
     remote.target.id.startsWith("ssh-live-") &&
     ticket &&
     sessionDetail &&
     key &&
-    key === sessionDetail.sessionKey &&
-    sessions.find((r) => r.sessionKey === key)?.sourceLabel !== "Zstd";
+    key === sessionDetail.sessionKey;
+  const packed = Boolean(sessionDetail?.remoteView?.packed);
   const [draft, setDraft] = useState<Draft | null>(null);
-  const probe = useWriteProbe(draft?.content, key, busy);
+  const probe = useWriteProbe(draft?.content, key, busy, true, !packed);
   const threadId = sessionDetail?.sessionId;
-  const disabled = !ready || busy || Boolean(receipt) || Boolean(draft);
+  const title = sessionDetail?.title ?? "";
+  const writing = useWriting(remote.target.id);
+  const disabled = !ready || writing || busy || Boolean(receipt) || Boolean(draft);
   const scope = JSON.stringify([
     remote.target.id,
     ticket,
@@ -185,7 +239,7 @@ export function RemoteIntegrity({
   ]);
   const connection = remote.connection;
   const inspect = useCallback(
-    async (selected?: TimelineBlock) => {
+    async (selected?: TimelineBlock[], replacement?: TimelineBlock) => {
       if (!(ticket && key) || disabled || pending.current) {
         return;
       }
@@ -201,7 +255,11 @@ export function RemoteIntegrity({
           controller.signal
         );
         if (!controller.signal.aborted) {
-          setReceipt(data);
+          if (replacement) {
+            setDraft({ block: replacement, content: { current: replacement.content }, digest: data.digest });
+          } else {
+            setReceipt(data);
+          }
         }
       } catch (e) {
         if (!controller.signal.aborted) {
@@ -231,7 +289,7 @@ export function RemoteIntegrity({
     const failed = (err: unknown) => {
       if (remoteError(err) === "remote.active") {
         probe.retry();
-        setDraft({ ...draft, error: undefined });
+        setDraft({ ...draft, recheck: true, error: undefined });
         return;
       }
       const { uncertain, blocked } = writeFailure(err);
@@ -239,25 +297,22 @@ export function RemoteIntegrity({
         remember({ scope });
       }
       const key = remoteError(err);
-      const error =
-        uncertain &&
-        key !== "remote.ProjectionPending" &&
-        key !== "remote.ReleasePending"
-          ? t("write.unknown")
-          : t(key);
+      const error = writeMessage(t, err, uncertain);
       const recovery =
         uncertain && (probe.occupied || key === "remote.ReleasePending")
           ? t("remote.releaseRecovery", { id: threadId ?? "" })
           : "";
       setDraft({
         ...draft,
+        recheck: true,
         blocked,
         error: blocked
           ? `${error} ${recovery} ${t("remote.verifyAgain")}`
           : error,
       });
     };
-    const writable = ready && (probe.free || probe.occupied);
+    const release = !packed && probe.occupied;
+    const writable = ready && (!packed || !!draft.digest) && (probe.free || release);
     const commitEdit = async (value: string) => {
       if (
         !writable ||
@@ -275,16 +330,24 @@ export function RemoteIntegrity({
       content.current = value;
       setBusy(true);
       try {
+        // Each attempted write consumes the worker's inspection. A manual
+        // retry must bind the same version, never silently accept a new one.
+        if (draft.recheck && draft.digest) {
+          const again = await connection.read<Receipt>({ op: "inspect", key }, ticket, signal);
+          signal.throwIfAborted();
+          if (again.digest !== draft.digest) throw new Error("Changed");
+        }
         const change: RemoteChange = {
           op: "edit",
-          ...(probe.occupied ? { release: true } : {}),
+          ...(release ? { release: true } : {}),
+          ...(draft.digest ? { digest: draft.digest } : {}),
           key,
           role: block.role,
           old: block.content,
           text: value,
         };
-        const result = await verifiedWrite(connection.target.id, threadId ?? "", change,
-          () => connection.read<Receipt>(change, ticket, signal));
+        const result = await verifiedWrite(connection.target.id, threadId ?? "", change, title, t,
+          (signal, progress) => connection.read<Receipt>(change, ticket, signal, progress));
         signal.throwIfAborted();
         remember({
           scope,
@@ -322,9 +385,9 @@ export function RemoteIntegrity({
       saving: busy,
       writing: true,
       blocked: !!draft.blocked || !writable,
-      release: probe.occupied,
+      release,
       notice: draft.blocked ? undefined : probe.notice,
-      waiting: busy && probe.occupied ? <ReleaseProgress /> : undefined,
+      waiting: busy ? <ReleaseProgress /> : undefined,
       error: draft.error || "",
       syncDraft: (_id: string, value: string) => {
         content.current = value;
@@ -334,7 +397,9 @@ export function RemoteIntegrity({
     };
   }, [
     draft,
+    packed,
     threadId,
+    title,
     probe,
     dispatch,
     ticket,
@@ -355,6 +420,35 @@ export function RemoteIntegrity({
     register({
       editor,
       disabled,
+      async deleteTurns(digest, turns, release, recompact = false) {
+        if (disabled || !key || pending.current || (release && packed)) { throw new Error("WritePending"); }
+        const change: RemoteChange = { op: "deleteTurns", key, digest, turns, ...(recompact ? { recompact } : {}), ...(release ? { release: true } : {}) };
+        const controller = new AbortController();
+        pending.current = controller;
+        setBusy(true);
+        try {
+          const result = await verifiedWrite(remote.target.id, sessionDetail.sessionId, change, sessionDetail.title, t,
+            (signal, progress) => connection.read<Receipt>(change, ticket, signal, progress));
+          if (!controller.signal.aborted) {
+            remember({ scope, before: digest, after: result.digest });
+            reload();
+          }
+        } catch (e) {
+          if (writeFailure(e).uncertain) { remember({ scope, before: digest }); }
+          throw e;
+        } finally {
+          pending.current = null;
+          setBusy(false);
+        }
+      },
+      eraseRange(blocks) {
+        if (!(blocks.length && blocks.every((b) =>
+          sessionDetail.blocks.includes(b) && eligibleMessage(b) && b.content.trim()
+        ))) {
+          return;
+        }
+        return inspect(blocks);
+      },
       select(block, clear) {
         const index = sessionDetail.blocks
           .filter(eligibleMessage)
@@ -368,7 +462,9 @@ export function RemoteIntegrity({
           return;
         }
         if (clear) {
-          inspect(block);
+          inspect([block]);
+        } else if (packed) {
+          return inspect(undefined, block);
         } else {
           setError("");
           setDraft({ block, content: { current: block.content } });
@@ -376,7 +472,7 @@ export function RemoteIntegrity({
       },
     });
     return () => register(null);
-  }, [available, sessionDetail, register, disabled, inspect, editor]);
+  }, [available, sessionDetail, register, disabled, inspect, editor, packed, key, ticket, remote.target.id, connection, remember, scope, reload, t]);
   if (!(available && ticket && sessionDetail)) {
     return null;
   }
@@ -429,6 +525,7 @@ export function RemoteIntegrity({
           refresh={refresh}
           reload={reload}
           selection={selection}
+          packed={packed}
           ticket={ticket}
         />
       )}
@@ -443,7 +540,36 @@ function backupTime(ms?: number) {
   return ` · ${new Date(ms).toLocaleString()}`;
 }
 
+function submitLabel(clear: boolean, release: boolean) {
+  if (release) {
+    return "remote.releaseClear";
+  }
+  return clear ? "remote.clear" : "remote.revert";
+}
+
+function ClearPreview({ selection, detail }: { selection: TimelineBlock[]; detail: SessionDetail }) {
+  const { t } = useDesktop();
+  const batch = selection.length > 1;
+  const preview = selection.map((b) => batch
+    ? `#${detail.blocks.indexOf(b) + 1} · ${b.role}\n${b.content}`
+    : b.content);
+  return (
+    <>
+      <p className="text-[var(--crimson-fg)]">
+        {batch ? t("remote.batchWarning", { count: selection.length }) : t("remote.warning")}
+      </p>
+      <pre className="max-h-52 overflow-auto whitespace-pre-wrap">{preview.join("\n\n")}</pre>
+    </>
+  );
+}
+
+function CloseLabel({ busy }: { busy: boolean }) {
+  const { t } = useDesktop();
+  return t(busy ? "remote.background" : "trust.close");
+}
+
 function ChangeDialog({
+  packed,
   selection,
   comparison,
   record,
@@ -454,7 +580,8 @@ function ChangeDialog({
   refresh,
   reload,
 }: {
-  selection?: TimelineBlock;
+  packed: boolean;
+  selection?: TimelineBlock[];
   comparison?: ReturnType<typeof compareVersion>;
   record: (after?: string) => void;
   detail: SessionDetail;
@@ -465,20 +592,25 @@ function ChangeDialog({
   refresh: () => void;
 }) {
   const { remote, t } = useDesktop();
-  const probe = useWriteProbe(receipt, detail.sessionKey);
   const clear = Boolean(selection);
   const [backup, setBackup] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
+  const probe = useWriteProbe(receipt, detail.sessionKey, busy || !!problem, clear, !packed);
+  const release = clear && !packed && probe.occupied;
   const [uncertain, setUncertain] = useState(false);
   const pending = useRef<AbortController | null>(null);
   useEffect(() => () => pending.current?.abort(), []);
-  const block = selection;
+  const block = selection?.[0];
   const valid = clear
-    ? !!block && detail.blocks.includes(block)
+    ? !!block && selection?.every((item) => detail.blocks.includes(item))
     : receipt.backups.includes(backup);
+  const hidden = useRef(false);
+  const [open, setOpen] = useState(true);
   const finish = () => {
     if (busy) {
+      hidden.current = true;
+      setOpen(false);
       return;
     }
     close();
@@ -496,10 +628,26 @@ function ChangeDialog({
           old: block.content,
           text: "",
           clear: true,
+          ...(selection && selection.length > 1
+            ? { additional: selection.slice(1).map((b): [string, string] => [b.role, b.content]) }
+            : {}),
+          ...(release ? { release: true } : {}),
         }
       : { ...shared, op: "restore", backup };
   }
-  const canSubmit = Boolean(probe.free && valid && !busy && !problem);
+  const canSubmit = (probe.free || release) && valid && !busy && !problem;
+  function showFailure(e: unknown) {
+    if (writeFailure(e).uncertain) {
+      record();
+      setUncertain(true);
+    }
+    if (hidden.current) {
+      close();
+      refresh();
+    } else {
+      setProblem(writeMessage(t, e));
+    }
+  }
   async function submit() {
     if (!canSubmit || pending.current) {
       return;
@@ -508,9 +656,8 @@ function ChangeDialog({
     setBusy(true);
     pending.current = new AbortController();
     try {
-      const signal = pending.current.signal;
-      const result = await verifiedWrite(remote.target.id, detail.sessionId, change,
-        () => remote.connection.read<Receipt>(change, ticket, signal));
+      const result = await verifiedWrite(remote.target.id, detail.sessionId, change, detail.title, t,
+        (signal, progress) => remote.connection.read<Receipt>(change, ticket, signal, progress));
       if (pending.current.signal.aborted) {
         return;
       }
@@ -518,19 +665,10 @@ function ChangeDialog({
       close();
       reload();
     } catch (e) {
-      const code = errorCode(e);
-      if (code === "SSH_CANCELLED" || pending.current.signal.aborted) {
+      if (pending.current.signal.aborted) {
         return;
       }
-      if (code === "Active") {
-        probe.retry();
-        return;
-      }
-      if (uncertainWrite(code)) {
-        record();
-        setUncertain(true);
-      }
-      setProblem(t(remoteError(e)));
+      showFailure(e);
     } finally {
       pending.current = null;
       setBusy(false);
@@ -543,7 +681,7 @@ function ChangeDialog({
           finish();
         }
       }}
-      open
+      open={open}
     >
       <DialogContent className="max-w-[680px] rounded-lg border-[var(--line-strong)] bg-[var(--bg-panel)] text-[var(--text-hi)]">
         <DialogHeader>
@@ -551,26 +689,20 @@ function ChangeDialog({
         </DialogHeader>
         <DialogBody className="space-y-3 px-5 py-4 text-xs">
           <DialogDescription className="text-[var(--text-mid)]">
-            {t("remote.precaution")}
+            {t(packed ? "remote.packedNotice" : "remote.precaution")}
           </DialogDescription>
           <p className="truncate">
             {remote.target.label} · {detail.title}
           </p>
           {!(busy || problem) && probe.notice}
+          {busy && <ReleaseProgress />}
           {comparison && !problem && <p role="alert">{t(comparison)}</p>}
           <fieldset
             className="grid min-w-0 gap-3"
             disabled={busy || Boolean(problem)}
           >
             {clear ? (
-              <>
-                <p className="text-[var(--crimson-fg)]">
-                  {t("remote.warning")}
-                </p>
-                <pre className="max-h-52 overflow-auto whitespace-pre-wrap">
-                  {block?.content}
-                </pre>
-              </>
+              <ClearPreview selection={selection ?? []} detail={detail} />
             ) : (
               <>
                 <label>
@@ -596,7 +728,7 @@ function ChangeDialog({
           </fieldset>
           {problem && (
             <p role="alert">
-              {problem} {t("remote.verifyAgain")}
+              {problem} {uncertain && t("remote.verifyAgain")}
             </p>
           )}
           {uncertain && <p role="alert">{t("write.unknown")}</p>}
@@ -604,19 +736,19 @@ function ChangeDialog({
         <DialogFooter>
           <button
             className="hud-btn"
-            disabled={busy}
             onClick={finish}
             type="button"
           >
-            {t("trust.close")}
+            <CloseLabel busy={busy} />
           </button>
           <button
             className="hud-btn text-[var(--cyan-fg)]"
             disabled={!canSubmit}
+            key={release ? "archive" : "direct"}
             onClick={submit}
             type="button"
           >
-            {clear ? t("remote.clear") : t("remote.revert")}
+            {t(submitLabel(clear, release))}
           </button>
         </DialogFooter>
       </DialogContent>

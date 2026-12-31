@@ -59,7 +59,7 @@ fn normalize(path: &str) -> String {
 }
 
 fn regular(path: &Path) -> bool {
-    #[cfg(feature = "personal")]
+    #[cfg(any(feature = "personal", feature = "ssh-lab"))]
     if !crate::personal::regular(path) { return false; }
     path.symlink_metadata().is_ok_and(|m| m.is_file())
 }
@@ -121,8 +121,9 @@ impl Catalog {
             }
             return sample;
         }
-        #[cfg(feature = "personal")]
-        if crate::personal::require_root(settings, platform).is_err() { return Self::default(); }
+        #[cfg(any(feature = "personal", feature = "ssh-lab"))]
+        if (cfg!(feature = "personal") || settings.local_access.is_some())
+            && crate::personal::require_root(settings, platform).is_err() { return Self::default(); }
         let Some(user) = dirs::home_dir() else {
             return Self::default();
         };

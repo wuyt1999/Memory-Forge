@@ -11,7 +11,9 @@ type Result =
 export function useWriteProbe(
   owner: object | undefined,
   key?: string | null,
-  editorBusy?: boolean
+  editorBusy = false,
+  editing = false,
+  canRelease = true
 ) {
   const { remote, t } = useDesktop();
   const {
@@ -37,7 +39,7 @@ export function useWriteProbe(
         return;
       }
       const result = await connection
-        .read<Result>({ op: "probe", key }, ticket, signal)
+        .read<Result>({ op: "probe", key, editing }, ticket, signal)
         .catch(
           (error: unknown): Result => ({
             status: "error",
@@ -61,7 +63,7 @@ export function useWriteProbe(
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [owner, key, ticket, connection, attempt, editorBusy]);
+  }, [owner, key, ticket, connection, attempt, editorBusy, editing]);
   const result =
     reply && reply.owner === owner && reply.attempt === attempt
       ? reply.result
@@ -77,11 +79,7 @@ export function useWriteProbe(
         case "free":
           return null;
         case "occupied":
-          return t(
-            editorBusy === undefined
-              ? "remote.occupied"
-              : "remote.releaseNotice"
-          );
+          return t(editing && canRelease ? "remote.releaseNotice" : "remote.occupied");
         default:
           return t("remote.probing");
       }
@@ -101,5 +99,5 @@ export function useWriteProbe(
         </div>
       ),
     };
-  }, [result, retry, t, editorBusy]);
+  }, [result, retry, t, editing, canRelease]);
 }

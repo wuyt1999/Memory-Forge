@@ -2186,7 +2186,7 @@ dependencies = [
 
 [[package]]
 name = "memory-forge"
-version = "4.0.0-beta.1"
+version = "4.0.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2195,6 +2195,7 @@ dependencies = [
  "memory-forge-ssh-profile",
  "portable-pty",
  "reqwest 0.12.28",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2208,8 +2209,10 @@ dependencies = [
  "tauri-plugin-window-state",
  "thiserror 2.0.17",
  "tokio",
+ "uds_windows",
  "uuid",
  "winapi-util",
+ "windows-sys 0.61.2",
  "zstd",
 ]
 

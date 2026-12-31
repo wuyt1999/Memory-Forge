@@ -178,7 +178,8 @@ def roundtrip():
                         "window", key=packed["sessionKey"], page=0, search=False
                     )
                     assert page["detail"]["blocks"][0]["content"] == "compressed"
-                    call("inspect", key=packed["sessionKey"], expect="SessionAccess")
+                    compressed = call("inspect", key=packed["sessionKey"])
+                    assert len(compressed["digest"]) == 64 and compressed["backups"] == []
                     assert row["displayTitle"] == "Example title"
                     k = row["sessionKey"]
                     assert call("window", key=k, page=0, search=False)["more"]
@@ -252,7 +253,7 @@ def main():
         tests = (HERE / "test_remote_transaction.py").read_text(encoding="utf-8")
         remote = lab.REPO / "src-tauri/crates/ssh-transport/src/remote"
         program = b"\n".join((remote / name).read_bytes()
-                              for name in ("projections.py", "release.py", "inspect.py"))
+                              for name in ("projections.py", "release.py", "packed.py", "recompact.py", "turns.py", "inspect.py"))
         sp.run(
             [
                 lab.WSL,

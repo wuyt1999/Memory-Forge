@@ -1,3 +1,4 @@
+import { dragSpectrum } from "./spectrum";
 import { expect, type Page, test } from "@playwright/test";
 import { buildSeed, installMockBackend, mockCalls } from "./mock-backend";
 
@@ -26,6 +27,11 @@ type Scenario =
   | "slow"
   | "expired"
   | "packed"
+  | "held"
+  | "turnLimit"
+  | "nativeTail"
+  | "oversized"
+  | "covered"
   | "replies"
   | "windows"
   | "changed";
@@ -60,6 +66,7 @@ async function prepare(page: Page, scenario: Scenario = "normal") {
         page?: number;
         reverse?: boolean;
         release?: boolean;
+        additional?: [string, string][];
         op: string;
         text?: string;
         offset?: number;
@@ -75,7 +82,7 @@ async function prepare(page: Page, scenario: Scenario = "normal") {
     }
     const win = window as unknown as {
       __TAURI_INTERNALS__: {
-        invoke: (cmd: string, args: { request: Request }) => Promise<unknown>;
+        invoke: (cmd: string, args: { request: Request; progress?: { onmessage: (stage: string) => void } }) => Promise<unknown>;
       };
       remoteCalls: Request[];
       releaseLate?: () => void;
@@ -99,6 +106,7 @@ async function prepare(page: Page, scenario: Scenario = "normal") {
     let savedMessage: string | undefined;
     let writes = 0;
     let probes = 0;
+    let clearRejected = false;
     let checks = 0;
     win.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
       if (cmd !== "ssh_lab_remote") {
@@ -245,7 +253,7 @@ async function prepare(page: Page, scenario: Scenario = "normal") {
       }
       if (op === "probe") {
         probes += 1;
-        if (probes === 4 || (checks === 2 && writes === 0)) {
+        if ((["packed", "held"].includes(scenario) && probes === 1) || clearRejected || probes === 4 || (checks === 2 && writes === 0)) {
           return reply({ status: "occupied" });
         }
         if (probes === 5) {
@@ -253,17 +261,81 @@ async function prepare(page: Page, scenario: Scenario = "normal") {
         }
         return reply({ status: "free" });
       }
+      if (op === "turnPlan") {
+        if (scenario === "turnLimit") {
+          return reply(null, "TurnBytes(1073741825)");
+        }
+        if (scenario === "nativeTail") {
+          return reply({ digest, backups: [], turns: [
+            { prompt: "Earlier", time: "", count: 8, hashes: [], blocked: false },
+            { prompt: "Covered question", time: "", count: 140, hashes: [], blocked: false, compacted: true,
+              fallback: true, opaque: true, replay: 2076067, load: 237776, window: 256000, summaries: 1 },
+            { prompt: "Last question", time: "", count: 15, hashes: [], blocked: false, load: 19323 },
+          ] });
+        }
+        if (scenario === "oversized") {
+          return reply({ digest, backups: [], turns: [
+            { prompt: "Long", hashes: [], count: 4, blocked: false, compacted: true, replay: 481000, window: 10000, load: 100, summaries: 1 },
+            { prompt: "Other", hashes: [], count: 5, blocked: false, load: 2000 },
+            { prompt: "Keep", hashes: [], count: 2, blocked: false },
+          ] });
+        }
+        return reply({ digest, backups: [], turns: [
+          { prompt: "Earlier", time: "", hashes: [], count: 4, blocked: scenario !== "covered",
+            compacted: true, reason: scenario === "covered" ? null : "tool", replay: 9500, window: 10000, load: 100, summaries: 2 },
+          { prompt: "", time: "", hashes: [], count: 7, blocked: false },
+        ] });
+      }
+      if (op === "deleteTurns") {
+        if (req.action.release) {
+          args.progress?.onmessage("archive");
+          await delayed();
+          args.progress?.onmessage("unarchive");
+          await delayed();
+        }
+        previous = digest;
+        digest = "d".repeat(64);
+        return reply({ digest, backups: [previous], revision: { before: previous, modified: 1237 } });
+      }
       if (op === "inspect") {
         return reply({ digest, backups: [previous], backupTimes: [1_730_000_000_000] });
       }
       if (op === "edit" || op === "restore") {
+        if (op === "restore" && scenario === "packed") {
+          previous = digest;
+          digest = "a".repeat(64);
+          savedMessage = undefined;
+          return reply({ digest, backups: [previous], revision: { before: previous, modified: 1235 } });
+        }
+        if (scenario === "packed" && op === "edit" && req.action.text) {
+          previous = digest;
+          digest = "b".repeat(64);
+          savedMessage = req.action.text;
+          return reply({ digest, backups: [previous], revision: { before: previous, modified: 1234 } });
+        }
+        if (req.action.additional?.length && req.action.clear) {
+          if (scenario === "held") {
+            args.progress?.onmessage("verify");
+            await delayed();
+            return reply(null, "HelperFailed");
+          }
+          previous = digest;
+          digest = "b".repeat(64);
+          savedMessage = "";
+          return reply({ digest, backups: [previous], revision: {before:previous, modified: 1234} });
+        }
         if (++checks === 1) {
           return reply(null, "ProjectionConflict");
         }
         if (checks === 2) {
           return reply(null, "DirectoryMode");
         }
+        if (req.action.clear && !clearRejected) {
+          clearRejected = true;
+          return reply(null, "InvalidRecordingAt(2545)");
+        }
         if (req.action.release) {
+          args.progress?.onmessage("backup");
           await delayed();
         }
         writes += 1;
@@ -350,7 +422,8 @@ async function prepare(page: Page, scenario: Scenario = "normal") {
               : Array.from({ length: 24 }, (_, n) => ({
                   ...data.blocks[0],
                   id: String(index * 24 + n),
-                  content: "Record #".concat(String(index * 24 + n)),
+                  content: scenario === "packed" && savedMessage === "" && index === 2 && n >= 21
+                    ? "" : savedMessage && index === 2 && n === 21 ? savedMessage : "Record #".concat(String(index * 24 + n)),
                 }));
           return reply({ detail: data, more: part < 2 });
         }
@@ -1042,9 +1115,13 @@ test("prepared profile checks the sample key before a separate offline SFTP conn
   await expect(selector(page)).toHaveValue("local");
 });
 
-async function setupTrust(page: Page) {
-  await prepare(page);
-  await page.evaluate(() => {
+async function setupTrust(
+  page: Page,
+  match: "multi" | "single" | "changed" = "multi",
+  scenario: Scenario = "normal"
+) {
+  await prepare(page, scenario);
+  await page.evaluate((mode) => {
     const mock = (
       window as unknown as {
         __mock: {
@@ -1063,9 +1140,15 @@ async function setupTrust(page: Page) {
     host.handlers.ssh_live_trust = (args) => {
       const { control } = args as { control: { op: string; epoch?: string } };
       if (control.op === "discover") {
+        if (mode !== "multi") {
+          return { host: `SHA256:${"A".repeat(43)}`, user: `SHA256:${"B".repeat(43)}` };
+        }
         return { host: `SHA256:${"A".repeat(43)}`, users: [`SHA256:${"B".repeat(43)}`, `SHA256:${"C".repeat(43)}`] };
       }
       if (control.op === "confirmLocal") {
+        if (mode === "changed") {
+          throw new Error("SSH_TRUST_CONFLICT");
+        }
         epoch = "1234567890123456789";
       }
       if (control.op === "revoke" && control.epoch === epoch) {
@@ -1073,7 +1156,7 @@ async function setupTrust(page: Page) {
       }
       return { epoch };
     };
-  });
+  }, match);
   const dialog = page.getByRole("dialog");
   const click = async (name: string) => {
     await dialog.getByRole("button", { name, exact: true }).click();
@@ -1095,7 +1178,7 @@ test("display preferences reveal untitled SSH sessions without list controls", a
   await expect(page.getByRole("switch", {name:"Collapse GPT replies by default"})).toBeChecked();
   await page.getByRole("region", { name: "SSH server management" })
     .getByRole("button", {name:"Connect", exact:true}).click();
-  await click("Match local public keys");
+  await expect(dialog.getByRole("radio")).toHaveCount(2);
   await dialog.getByRole("radio").first().check();
   await click("Verify and connect");
   await expect(page.getByRole("button", { name: "Zstd · 019f5a65" })).toBeVisible();
@@ -1112,13 +1195,231 @@ test("first connection verifies trust before browsing and cancellation stays off
   await expect(dialog).toHaveCount(0);
   await connect.click();
   await expect(dialog.getByRole("textbox")).toHaveCount(0);
-  await click("Match local public keys");
+  await expect(dialog.getByRole("radio")).toHaveCount(2);
   await expect(dialog.getByRole("button", { name: "Verify and connect" })).toBeDisabled();
   await dialog.getByRole("radio").last().check();
   expect((await calls(page)).every((c) => c.action.op === "status")).toBe(true);
   await click("Verify and connect");
   await expect(first(page)).toBeVisible();
   expect((await calls(page)).filter((c) => c.action.op === "connect")).toHaveLength(1);
+});
+
+test("Connect verifies a single local key pair without an extra prompt", async ({ page }) => {
+  const { dialog } = await setupTrust(page, "single");
+  const panel = page.getByRole("region", { name: "SSH server management" });
+  expect((await calls(page)).every((c) => c.action.op === "status")).toBe(true);
+  await panel.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(first(page)).toBeVisible();
+  await expect(dialog).toHaveCount(0);
+  expect((await calls(page)).filter((c) => c.action.op === "connect")).toHaveLength(1);
+});
+
+test("SSH native tail reuses a checkpoint without token consent and rejects a partial selection", async ({ page }) => {
+  await setupTrust(page, "single", "nativeTail");
+  await page.getByRole("region", { name: "SSH server management" })
+    .getByRole("button", { name: "Connect", exact: true }).click();
+  await first(page).click();
+  await page.getByRole("button", { name: "Manage turns" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("checkbox", { name: /Covered question/ }).check();
+  const submit = dialog.getByRole("button", { name: "Back up and delete turns" });
+  await expect(submit).toBeDisabled();
+  await expect(dialog).toContainText("Native encrypted summaries cannot be transferred safely");
+  await dialog.getByRole("checkbox", { name: /Last question/ }).check();
+  await expect(dialog).toContainText("Reuse the last summary");
+  await expect(dialog.getByRole("checkbox", { name: /Allow token use/ })).toHaveCount(0);
+  await submit.click();
+  await expect(dialog).toHaveCount(0);
+  const writes = (await calls(page)).filter(c => c.action.op === "deleteTurns");
+  expect(writes).toHaveLength(1);
+  expect(writes[0].action.turns).toEqual([1, 2]);
+  expect(writes[0].action.recompact).toBeUndefined();
+});
+
+test("SSH oversized turns become eligible only when the retained context fits", async ({ page }) => {
+  await setupTrust(page, "single", "oversized");
+  await page.getByRole("region", { name: "SSH server management" })
+    .getByRole("button", { name: "Connect", exact: true }).click();
+  await first(page).click();
+  await page.getByRole("button", { name: "Manage turns" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("2 of 3 turns can be deleted individually");
+  await dialog.getByRole("checkbox", { name: /Exceeds replay limit alone/ }).check();
+  await expect(dialog).toContainText("Beyond the segmented replay limit");
+  await dialog.getByRole("checkbox", { name: /Other/ }).check();
+  await expect(dialog.getByRole("checkbox", { name: /Allow token use/ })).toBeVisible();
+  expect((await calls(page)).filter(c => c.action.op === "deleteTurns")).toHaveLength(0);
+});
+
+test("SSH whole turns submit token consent only on explicit confirmation", async ({ page }) => {
+  await setupTrust(page, "single", "covered");
+  await page.getByRole("region", { name: "SSH server management" })
+    .getByRole("button", { name: "Connect", exact: true }).click();
+  await first(page).click();
+  await page.getByRole("button", { name: "Manage turns" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("checkbox").first().check();
+  const submit = dialog.getByRole("button", { name: "Confirm compaction, backup and deletion" });
+  await expect(submit).toBeDisabled();
+  await dialog.getByRole("checkbox", { name: /Allow token use/ }).check();
+  expect((await calls(page)).filter(c => c.action.op === "deleteTurns")).toHaveLength(0);
+  await submit.click();
+  await expect(dialog).toHaveCount(0);
+  const writes = (await calls(page)).filter(c => c.action.op === "deleteTurns");
+  expect(writes).toHaveLength(1);
+  expect(writes[0].action).toMatchObject({ digest: "a".repeat(64), turns: [0], recompact: true });
+});
+
+test("SSH whole turns only offer temporary archive for a held plain recording", async ({ page }) => {
+  await setupTrust(page, "single", "held");
+  await page.getByRole("region", { name: "SSH server management" })
+    .getByRole("button", { name: "Connect", exact: true }).click();
+  await first(page).click();
+  await page.getByRole("button", { name: "Manage turns" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("1 of 2 turns selectable");
+  await expect(dialog).toContainText("Unmatched tool calls or results in replay range");
+  await expect(dialog.getByRole("checkbox").first()).toBeDisabled();
+  await dialog.getByText("Empty prompt").click();
+  const remove = dialog.getByRole("button", { name: "Temporarily archive, back up and delete turns" });
+  await expect(remove).toBeEnabled();
+  const writes = async () => (await calls(page)).filter(c => c.action.op === "deleteTurns");
+  expect(await writes()).toHaveLength(0);
+  await remove.click();
+  await expect(dialog).toContainText("Archiving temporarily");
+  await dialog.getByRole("button", { name: "Run in background" }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(selector(page)).toBeDisabled();
+  await releaseLate(page);
+  await expect(page.getByText("Restoring conversation", { exact: true })).toBeVisible();
+  await expect(page.getByText("Write and backup confirmed")).toHaveCount(0);
+  await releaseLate(page);
+  await expect(page.getByText("Write and backup confirmed")).toBeVisible();
+  await expect(selector(page)).toBeEnabled();
+  expect((await writes()).map(c => c.action)).toEqual([
+    expect.objectContaining({ release: true, digest: "a".repeat(64), turns: [1] }),
+  ]);
+});
+
+test("SSH whole turns explain file limits without enabling deletion", async ({ page }) => {
+  await setupTrust(page, "single", "turnLimit");
+  await page.getByRole("region", { name: "SSH server management" })
+    .getByRole("button", { name: "Connect", exact: true }).click();
+  await first(page).click();
+  await page.getByRole("button", { name: "Manage turns" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("1073741825 bytes");
+  await expect(dialog).toContainText("1 GiB");
+  await expect(dialog.getByRole("button", { name: "Back up and delete turns" })).toBeDisabled();
+  expect((await calls(page)).filter(c => c.action.op === "deleteTurns")).toHaveLength(0);
+});
+
+test("SSH whole turns never archive an occupied Zstd file", async ({ page }) => {
+  await setupTrust(page, "single", "packed");
+  await page.getByRole("region", { name: "SSH server management" })
+    .getByRole("button", { name: "Connect", exact: true }).click();
+  await page.getByRole("button", { name: "Zstd · Remote first" }).click();
+  await page.getByRole("button", { name: "Manage turns" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText("Empty prompt").click();
+  await expect(dialog).toContainText("File in use.");
+  await expect(dialog.getByRole("button", { name: "Back up and delete turns" })).toBeDisabled();
+  await expect(dialog.getByText("Temporarily archive", { exact: false })).toHaveCount(0);
+});
+
+test("SSH whole turns show empty prompts, bind the digest and never write on cancel", async ({ page }) => {
+  await setupTrust(page, "single");
+  await page.getByRole("region", { name: "SSH server management" })
+    .getByRole("button", { name: "Connect", exact: true }).click();
+  await first(page).click();
+  const manage = page.getByRole("button", { name: "Manage turns" });
+  await manage.click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("checkbox").first()).toBeDisabled();
+  await page.keyboard.press("Escape");
+  expect((await calls(page)).filter(c => c.action.op === "deleteTurns")).toHaveLength(0);
+  await manage.click();
+  await dialog.getByText("Empty prompt").click();
+  await dialog.getByRole("button", { name: "Back up and delete turns" }).click();
+  await expect(dialog).toHaveCount(0);
+  const writes = (await calls(page)).filter(c => c.action.op === "deleteTurns");
+  expect(writes).toHaveLength(1);
+  expect(writes[0].action).toMatchObject({ digest: "a".repeat(64), turns: [1] });
+});
+
+test("SSH spectrum highlights a folded reply and follows the message under the pointer", async ({ page }) => {
+  await setupTrust(page, "single");
+  await page.getByRole("region", { name: "SSH server management" })
+    .getByRole("button", { name: "Connect", exact: true }).click();
+  await first(page).click();
+  const cells = page.getByTestId("dna-track").getByRole("button");
+  await cells.nth(2).click();
+  const current = page.locator("[data-index][data-spectrum-current]");
+  await expect(current).toContainText("Remote reply last");
+  await expect(cells.nth(2)).toHaveAttribute("aria-current", "location");
+  await page.getByText("Remote message connection-1", { exact: true }).hover();
+  await expect(cells.first()).toHaveAttribute("aria-current", "location");
+  await expect(current).toContainText("Remote message connection-1");
+  expect((await calls(page)).filter(c => ["edit", "deleteTurns"].includes(c.action.op))).toHaveLength(0);
+});
+
+test("SSH range clear in background keeps an unresolved write blocked after missing receipt", async ({ page }) => {
+  await setupTrust(page, "single", "held");
+  await page.getByRole("region", { name: "SSH server management" })
+    .getByRole("button", { name: "Connect", exact: true }).click();
+  await first(page).click();
+  await dragSpectrum(page, 0, 2);
+  await page.getByRole("button", { name: "Erase Selected" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Temporarily archive, back up and clear" }).click();
+  await expect(dialog).toContainText("Verifying written data");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByText("Verifying written data")).toBeVisible();
+  await expect(page.getByText("Write and backup confirmed")).toHaveCount(0);
+  await releaseLate(page);
+  await expect(page.getByRole("button", { name: "Reviewed, resume writes" })).toBeVisible();
+  expect((await calls(page)).filter(c => c.action.op === "edit")).toHaveLength(1);
+});
+
+test("SSH range clear verifies one batch, cancellation never writes", async ({ page }) => {
+  await setupTrust(page, "single");
+  const panel = page.getByRole("region", { name: "SSH server management" });
+  await panel.getByRole("button", { name: "Connect", exact: true }).click();
+  await first(page).click();
+  await expect(page.getByText("Remote message connection-1", { exact: true })).toBeVisible();
+  await dragSpectrum(page, 0, 2);
+  const erase = page.getByRole("button", { name: "Erase Selected" });
+  await page.getByRole("button", { name: "Export Range" }).click();
+  await expect.poll(async () => (await mockCalls(page, "session_export_selection")).length).toBe(1);
+  const exported = (await mockCalls(page, "session_export_selection"))[0].args;
+  expect(exported.content).toContain("Remote reply last");
+  await erase.click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("Clear these 3 messages");
+  await expect(dialog).toContainText("Remote reply last");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  const edits = async () => (await calls(page)).filter((c) => c.action.op === "edit");
+  expect(await edits()).toHaveLength(0);
+  await erase.click();
+  await dialog.getByRole("button", { name: "Back up and clear" }).click();
+  await expect(dialog).toHaveCount(0);
+  const writes = await edits();
+  expect(writes).toHaveLength(1);
+  expect(writes[0].action).toMatchObject({
+    digest: "a".repeat(64), clear: true, text: "", old: "Remote message connection-1",
+    additional: [["assistant", "Remote reply first"], ["assistant", "Remote reply last"]],
+  });
+});
+
+test("a changed key during matching blocks the first connection", async ({ page }) => {
+  const { dialog } = await setupTrust(page, "changed");
+  const panel = page.getByRole("region", { name: "SSH server management" });
+  await panel.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(dialog.getByRole("button", { name: "Match local public keys" })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Verify and connect" })).toBeDisabled();
+  expect((await calls(page)).every((c) => c.action.op === "status")).toBe(true);
 });
 
 test("Live SSH manages trust, searches pages and verifies edit and restore actions", async ({
@@ -1221,6 +1522,10 @@ test("Live SSH manages trust, searches pages and verifies edit and restore actio
   await expect(page.getByText("The session directory is writable by the group")).toBeVisible();
   await expect(editor).toHaveValue("changed synthetic text");
   await expect(release).toBeEnabled();
+  const latestProbe = async () =>
+    (await calls(page)).filter((c) => c.action.op === "probe").at(-1)?.action;
+  expect(await latestProbe()).toMatchObject({ editing: true });
+  expect(await latestProbe()).not.toHaveProperty("lastEdit");
   const saveStart = (await calls(page)).length;
   await release.click();
   await expect(page.getByText("Wait for server confirmation.", { exact: false })).toBeVisible();
@@ -1253,6 +1558,7 @@ test("Live SSH manages trust, searches pages and verifies edit and restore actio
   await expect(manage).not.toContainText("a".repeat(16));
   await manage.getByRole("combobox").first().selectOption("a".repeat(64));
   await manage.getByRole("button", { name: "Back up and restore" }).click();
+  expect(await latestProbe()).toMatchObject({ editing: false });
   await expect(manage).toHaveCount(0);
   expect(
     (await calls(page)).filter((c) => c.action.op === "restore")
@@ -1287,9 +1593,36 @@ test("Live SSH manages trust, searches pages and verifies edit and restore actio
   await expect(manage.getByText("Clear this message text only.")).toBeVisible();
   expect((await calls(page)).filter((c) => c.action.op === "edit")).toHaveLength(4);
   await manage.getByRole("button", { name: "Back up and clear" }).click();
+  await expect(manage.getByText("Invalid record on line 2545. No messages were changed.")).toBeVisible();
+  const lastEdit = async () => (await calls(page)).filter((c) => c.action.op === "edit").at(-1)?.action;
+  expect(await latestProbe()).toMatchObject({ editing: true });
+  expect(await lastEdit()).not.toHaveProperty("lastEdit");
+  expect(await lastEdit()).not.toHaveProperty("release");
+  const closeReview = manage.getByRole("button", { name: "Close", exact: true }).last();
+  await closeReview.click();
+  await first(page).click();
+  await headerEdit.click();
+  await expect(manage.getByText("File in use.", { exact: false })).toBeVisible();
+  await manage.getByRole("combobox").first().selectOption("a".repeat(64));
+  await expect(manage.getByRole("button", { name: "Back up and restore" })).toBeDisabled();
+  await closeReview.click();
+  await trash.click();
+  await expect(manage.getByText("Close this Codex session first.", { exact: false })).toHaveCount(0);
+  const releaseClear = manage.getByRole("button", { name: "Temporarily archive, back up and clear" });
+  await releaseClear.click();
+  await expect(manage.getByText("Wait for server confirmation.", { exact: false })).toBeVisible();
+  await expect(releaseClear).toBeDisabled();
+  expect(await lastEdit()).toMatchObject({
+    clear: true, release: true, digest: "b".repeat(64), text: "", old: "Remote message connection-1",
+  });
+  await manage.getByRole("button", { name: "Close", exact: true }).click();
   await expect(manage).toHaveCount(0);
-  expect((await calls(page)).filter((c) => c.action.op === "edit").at(-1)?.action)
-    .toMatchObject({clear:true,text:"",old:"Remote message connection-1"});
+  await expect(page.getByText("Backing up recording", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Disconnect", exact: true })).toBeDisabled();
+  await expect(headerEdit).toBeDisabled();
+  await releaseLate(page);
+  await expect(page.getByText("Write and backup confirmed")).toBeVisible();
+  await expect.poll(() => page.evaluate(() => localStorage.getItem("mf-write-v1:ssh-live-demo-1"))).toBeNull();
   await page.getByRole("button", { name: "Disconnect", exact: true }).click();
   await expect(selector(page)).toHaveValue("local");
   await page
@@ -1315,9 +1648,36 @@ test("remote Codex timestamps only the user above grouped replies", async ({ pag
   await expect(timeline.locator("time")).toHaveAttribute("datetime", "2026-01-01T00:00:00.000Z");
   await expect(timeline.getByText(/Remote reply/)).toHaveCount(0);
   await toggle.click();
+  await expect(timeline.getByText("Remote reply first")).toHaveCount(0);
+  await expect(timeline.getByText("Remote reply last")).toBeVisible();
+  await timeline.getByRole("button", {name:/Execution details/}).click();
   await expect(timeline.getByText("Remote reply first")).toBeVisible();
   await expect(timeline.getByText("Remote reply last")).toBeVisible();
   await expect(timeline.locator("time")).toHaveCount(1);
+});
+
+test("SSH spectrum opens both layers for a progress edit", async ({ page }) => {
+  await setupTrust(page, "single");
+  await page
+    .getByRole("region", { name: "SSH server management" })
+    .getByRole("button", { name: "Connect", exact: true })
+    .click();
+  await first(page).click();
+  const step = page.getByText("Remote reply first", { exact: true });
+  await expect(step).toHaveCount(0);
+  await page.getByTestId("dna-track").getByRole("button").nth(1).click();
+  await expect(
+    page.locator("[data-index][data-spectrum-current]")
+  ).toContainText("Remote reply first");
+  await step.dblclick();
+  await expect(page.locator("textarea")).toHaveValue("Remote reply first");
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(
+    page.getByText("Remote reply last", { exact: true })
+  ).toBeVisible();
+  expect(
+    (await calls(page)).filter((c) => c.action.op === "edit")
+  ).toHaveLength(0);
 });
 
 test("remote timeline opens at tail, preserves position on prepend and supports both edges", async ({
@@ -1367,6 +1727,65 @@ test("remote timeline opens at tail, preserves position on prepend and supports 
   expect(
     await page.evaluate(() => localStorage.getItem("ssh-lab-reading-edge"))
   ).toBe("earliest");
+});
+
+test("live SSH Zstd single edit binds inspected digest and refuses archive", async ({ page }) => {
+  await setupTrust(page, "single", "packed");
+  await page.getByRole("region", { name: "SSH server management" })
+    .getByRole("button", { name: "Connect", exact: true }).click();
+  await page.getByRole("button", { name: "Zstd · Remote first" }).click();
+  await page.getByText("Record #69", { exact: true }).first().dblclick();
+  await page.locator("textarea").fill("single replacement");
+  const save = page.getByRole("button", { name: "Save Changes" });
+  await expect(save).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Temporarily archive and save" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Check availability again" }).click();
+  await save.click();
+  await expect(page.getByText("single replacement", { exact: true }).first()).toBeVisible();
+  const edits = (await calls(page)).filter(c => c.action.op === "edit");
+  expect(edits).toHaveLength(1);
+  expect(edits[0].action).toMatchObject({ digest: "a".repeat(64), old: "Record #69", text: "single replacement" });
+  expect(edits[0].action.release).toBeFalsy();
+});
+
+test("live SSH Zstd verifies, clears a range and restores it without archive", async ({ page }) => {
+  await setupTrust(page, "single", "packed");
+  await page.getByRole("region", { name: "SSH server management" })
+    .getByRole("button", { name: "Connect", exact: true }).click();
+  await page.getByRole("button", { name: "Zstd · Remote first" }).click();
+  const question = page.getByText("Record #69", { exact: true }).first();
+  await expect(question).toBeVisible();
+  await expect(page.getByRole("button", { name: "Edit this message", exact: true }).first()).toBeAttached();
+  await expect(page.getByText("Zstd · Verify before writing")).toBeVisible();
+  await dragSpectrum(page, 21, 23);
+  const erase = page.getByRole("button", { name: "Erase Selected" });
+  await erase.click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("Zstd sessions");
+  await expect(dialog).toContainText("File in use.");
+  await expect(dialog.getByRole("button", { name: "Back up and clear" })).toBeDisabled();
+  await expect(dialog.getByText("Temporarily archive", { exact: false })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await erase.click();
+  await expect(dialog).toContainText("Record #71");
+  await dialog.getByRole("button", { name: "Back up and clear" }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByText("Record #68", { exact: true }).first()).toBeVisible();
+  await expect(question).toHaveCount(0);
+  const edits = (await calls(page)).filter((c) => c.action.op === "edit");
+  expect(edits).toHaveLength(1);
+  expect(edits[0].action).toMatchObject({
+    digest: "a".repeat(64), clear: true, text: "", old: "Record #69",
+    additional: [["user", "Record #70"], ["user", "Record #71"]],
+  });
+  expect(edits[0].action).not.toHaveProperty("release");
+  await page.locator("header").getByRole("button", { name: "Restore backup", exact: true }).click();
+  await dialog.getByRole("combobox").selectOption("a".repeat(64));
+  await dialog.getByRole("button", { name: "Back up and restore" }).click();
+  await expect(question).toBeVisible();
+  const restored = (await calls(page)).filter((c) => c.action.op === "restore");
+  expect(restored).toHaveLength(1);
+  expect(restored[0].action).toMatchObject({ digest: "b".repeat(64), backup: "a".repeat(64) });
 });
 
 test("compressed timeline locates the last message by streaming forward", async ({
@@ -1429,6 +1848,9 @@ test("trusted SSH shortcuts disconnect before switching hosts and survive return
   const menu = selector(page);
   await expect(menu.locator('option[value="ssh-live-demo-1"]')).toHaveCount(1);
   await expect(menu.locator('option[value="ssh-live-demo-3"]')).toHaveCount(0);
+  await expect(menu.locator("option")).toHaveText([
+    "Local", "SSH · Office 1", "SSH · Office 2", "Manage remote servers…", "Mock server A",
+  ]);
   expect((await calls(page)).every((c) => c.action.op === "status")).toBe(true);
   const card = page.getByRole("article", { name: "Office 1" });
   await expect(card.getByText("Verified", { exact: true })).toBeVisible();

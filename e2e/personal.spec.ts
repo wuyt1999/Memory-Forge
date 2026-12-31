@@ -21,28 +21,25 @@ async function start(page: Page, configured: boolean, locale = "en") {
   await page.goto(configured ? "/settings" : "/");
 }
 
-test("personal first run allows SSH only, then explicit local read and write", async ({ page }) => {
+test("personal startup skips the access dialog and keeps optional read-only settings", async ({ page }) => {
   await start(page, false);
-  const welcome = page.getByRole("dialog");
-  await expect(welcome).toBeVisible();
-  await expect(welcome.getByRole("checkbox")).not.toBeChecked();
+  const link = page.getByRole("link", { name: "Settings · SSH" });
+  await expect(link).toBeVisible();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
   expect(await mockCalls(page, "personal_access")).toHaveLength(0);
-  await welcome.getByRole("button", { name: "SSH only" }).click();
-  await expect(welcome).toHaveCount(0);
-  await page.getByRole("link", { name: "Settings · SSH" }).click();
+  await link.click();
   const access = page.locator("#local-access");
-  const save = access.getByRole("button", { name: "Allow read-only access" });
+  const save = access.getByRole("button", { name: "Save local settings" });
+  await expect(access.getByRole("checkbox")).not.toBeChecked();
   await save.click();
   await expect(page.getByRole("link", { name: "Settings · Codex" })).toBeVisible();
   await access.getByRole("checkbox").check();
   await access.getByRole("textbox").fill("X:/other");
-  await expect(access.getByRole("checkbox")).not.toBeChecked();
-  await access.getByRole("checkbox").check();
-  await access.getByRole("button", { name: "Allow reading and editing" }).click();
+  await expect(access.getByRole("checkbox")).toBeChecked();
+  await save.click();
   await expect.poll(async () => (await mockCalls(page, "personal_access")).map((call) => call.args)).toEqual([
-    { home: null, writable: false },
-    { home: "X:/fixture", writable: false },
-    { home: "X:/other", writable: true },
+    { home: "X:/fixture", writable: true },
+    { home: "X:/other", writable: false },
   ]);
 });
 

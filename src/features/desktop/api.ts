@@ -28,8 +28,9 @@ const defaultSettings = {
   closeToTrayOnClose: true,
   launchOnStartup: false,
   reduceMotion: false,
-  foldCodexReplies: true,
+  foldCodexReplies: false,
   hideUntitledRemote: true,
+  hideEmptySessions: true,
   claudeHome: null,
   codexHome: null,
   codexProjectRoot: null,
@@ -349,6 +350,12 @@ export function describeSaveError(fallback: string, error: unknown): string {
 }
 
 // One immutable client per workspace. Async continuations keep their original source.
+export interface LocalWriteProbe {
+  state: "free" | "release" | "busy" | "blocked";
+  token?: string | null;
+  reason?: string | null;
+}
+
 export class DesktopApi {
   readonly source: SessionSource;
 
@@ -505,15 +512,21 @@ export class DesktopApi {
     });
   }
 
+  probeLocalWrite(sessionKey: string) {
+    return this.request<LocalWriteProbe>("session_local_probe", { platform: "codex", sessionKey });
+  }
+
   async editMessage(
     platform: string,
     messageId: string,
     content: string,
     sessionKey: string,
-    expectedContent?: string
+    expectedContent?: string,
+    localRelease?: string
   ) {
     if (isTauriRuntime()) {
       return this.request("session_edit_message", {
+        ...(localRelease ? { localRelease } : {}),
         platform,
         messageId,
         content,
@@ -534,13 +547,22 @@ export class DesktopApi {
     throw new Error("Tool call erasure is only available in the desktop app");
   }
 
+  turnPlan(sessionKey: string) {
+    return this.request<import("@/features/session/turn-dialog").TurnPlan>("session_turn_plan", { platform: "codex", sessionKey });
+  }
+
+  deleteTurns(sessionKey: string, digest: string, turns: number[], localRelease?: string, recompact = false) {
+    return this.request<void>("session_delete_turns", { platform: "codex", sessionKey, digest, turns, ...(recompact ? { recompact } : {}), ...(localRelease ? { localRelease } : {}) });
+  }
+
   async eraseMessages(
     platform: string,
     sessionKey: string,
-    targets: EraseTarget[]
+    targets: EraseTarget[],
+    localRelease?: string
   ): Promise<BatchEraseResult> {
     if (isTauriRuntime()) {
-      return this.request("session_erase_messages", { platform, sessionKey, targets });
+      return this.request("session_erase_messages", { platform, sessionKey, targets, ...(localRelease ? { localRelease } : {}) });
     }
     throw new Error("Batch erase is only available in the desktop app");
   }
@@ -581,7 +603,10 @@ export class DesktopApi {
     defaultName: string
   ): Promise<RawJsonlExportResult | null> {
     if (isTauriRuntime()) {
-      return this.request<RawJsonlExportResult | null>("session_export_raw_jsonl", {
+      const command = platform === "codex" && !this.source.localTools
+        ? "codex_export_copy"
+        : "session_export_raw_jsonl";
+      return this.request<RawJsonlExportResult | null>(command, {
         platform,
         sessionKey,
         defaultName,
@@ -591,6 +616,10 @@ export class DesktopApi {
   }
 
   /** Resolves to `false` when the user cancels the save dialog. */
+  exportSelection(defaultName: string, content: string) {
+    return invoke<boolean>("session_export_selection", { defaultName, content });
+  }
+
   async exportMarkdown(defaultName: string, content: string): Promise<boolean> {
     return this.request<boolean>("session_export_markdown", { defaultName, content });
   }

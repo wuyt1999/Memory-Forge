@@ -60,6 +60,8 @@ export type MessageKey =
   | "hideUntitledRemoteDesc"
   | "reduceMotion"
   | "reduceMotionDesc"
+  | "hideEmptySessions"
+  | "hideEmptySessionsDesc"
   | "terminalSection"
   | "terminalSectionDesc"
   | "preferredTerminal"
@@ -150,6 +152,8 @@ export type MessageKey =
   | "session.search"
   | "session.searchIndexing"
   | "session.searchIndexIncomplete"
+  | "session.hiddenEmpty"
+  | "session.showEmpty"
   | "session.noSessions"
   | "session.justNow"
   | "session.hoursAgo"
@@ -206,6 +210,10 @@ export type MessageKey =
   | "session.filter.user"
   | "session.showReply"
   | "session.hideReply"
+  | "session.process"
+  | "session.process.progress"
+  | "session.process.thinking"
+  | "session.process.tools"
   | "session.filter.assistant"
   | "session.filter.thinking"
   | "session.totalMessages"
@@ -217,6 +225,7 @@ export type MessageKey =
   | "session.exportRecent"
   | "session.exportSince"
   | "session.exportMarkdown"
+  | "session.exportPlainJsonl"
   | "session.exportRawJsonl"
   | "session.exportingRaw"
   | "session.rawExported"
@@ -432,6 +441,13 @@ export type MessageKey =
   | "hud.emptyTape"
   | "hud.filterSpike"
   | "hud.rangeSelected"
+  | "hud.rangeMarked"
+  | "hud.rangeWillErase"
+  | "hud.rangeSkipped"
+  | "hud.rangeCount"
+  | "hud.rangeSize"
+  | "hud.rangeOnly"
+  | "hud.rangeContext"
   | "hud.rangeTokens"
   | "hud.rangeEraseBtn"
   | "hud.rangeErasing"
@@ -621,11 +637,13 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     launchOnStartup: "开机自动启动",
     launchOnStartupDesc: "让应用跟随系统启动。",
     foldCodexReplies: "默认折叠 GPT 回复",
-    foldCodexRepliesDesc: "本机和远程 Codex 对话可单独展开回复",
+    foldCodexRepliesDesc: "关闭后直接显示最终回复。执行过程仍默认折叠，可单独展开。",
     hideUntitledRemote: "隐藏无标题的远程会话",
     hideUntitledRemoteDesc: "关闭后可按 ID 或文件名查看会话",
     reduceMotion: "减少动画",
     reduceMotionDesc: "对低性能设备更友好。",
+    hideEmptySessions: "隐藏空会话",
+    hideEmptySessionsDesc: "已收藏或重命名的会话仍会显示。",
     terminalSection: "首选终端",
     terminalSectionDesc: "恢复会话时使用的终端应用。",
     preferredTerminal: "终端应用",
@@ -712,6 +730,8 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     "session.search": "搜索会话...",
     "session.searchIndexing": "正在后台建立搜索索引（{indexed}/{total}），当前结果可能不完整",
     "session.searchIndexIncomplete": "搜索索引尚未完成，当前结果可能不完整",
+    "session.hiddenEmpty": "已隐藏 {count} 个空会话",
+    "session.showEmpty": "显示",
     "session.noSessions": "暂无会话",
     "session.justNow": "刚刚",
     "session.hoursAgo": "{count} 小时前",
@@ -759,6 +779,10 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     "session.filter.assistant": "助手",
     "session.showReply": "展开 GPT 回复",
     "session.hideReply": "收起 GPT 回复",
+    "session.process": "执行过程",
+    "session.process.progress": "{count} 条进度消息",
+    "session.process.thinking": "{count} 段推理",
+    "session.process.tools": "{count} 次工具调用",
     "session.filter.thinking": "思考",
     "session.totalMessages": "共 {count} 条消息",
     "session.export": "导出",
@@ -769,6 +793,7 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     "session.exportRecent": "最近 {count}",
     "session.exportSince": "起始日期",
     "session.exportMarkdown": "下载 Markdown (.md)",
+    "session.exportPlainJsonl": "导出未压缩的 JSONL 副本（含完整原始记录，请选择新文件）",
     "session.exportRawJsonl": "导出原始 JSONL (.jsonl)",
     "session.exportingRaw": "正在复制…",
     "session.rawExported": "原始 Session JSONL 已导出",
@@ -982,6 +1007,13 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     "hud.emptyTape": "空会话",
     "hud.filterSpike": "噪音峰",
     "hud.rangeSelected": "已框选 #{start} ~ #{end}",
+    "hud.rangeMarked": "已选中",
+    "hud.rangeWillErase": "将擦除",
+    "hud.rangeSkipped": "不擦除",
+    "hud.rangeCount": "将擦除 {count} / {total} 条",
+    "hud.rangeSize": "共 {total} 条",
+    "hud.rangeOnly": "仅看选中",
+    "hud.rangeContext": "显示上下文",
     "hud.rangeTokens": "共约 {tokens} tokens",
     "hud.rangeEraseBtn": "批量擦除选中内容",
     "hud.rangeErasing": "清理中...",
@@ -1170,11 +1202,13 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     launchOnStartup: "Launch on startup",
     launchOnStartupDesc: "Let the app follow system startup.",
     foldCodexReplies: "Collapse GPT replies by default",
-    foldCodexRepliesDesc: "Expand individual replies in local and remote Codex chats",
+    foldCodexRepliesDesc: "Turn off to show final replies immediately. Execution details stay collapsed until opened.",
     hideUntitledRemote: "Hide untitled remote sessions",
     hideUntitledRemoteDesc: "Turn off to see sessions by ID or filename",
     reduceMotion: "Reduce motion",
     reduceMotionDesc: "Better for lower-powered machines.",
+    hideEmptySessions: "Hide empty sessions",
+    hideEmptySessionsDesc: "Starred or renamed sessions stay visible.",
     terminalSection: "Preferred Terminal",
     terminalSectionDesc: "Terminal app used when resuming sessions.",
     preferredTerminal: "Terminal app",
@@ -1261,6 +1295,8 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     "session.search": "Search sessions...",
     "session.searchIndexing": "Building search index in background ({indexed}/{total}); results may be incomplete",
     "session.searchIndexIncomplete": "Search index is not complete; results may be incomplete",
+    "session.hiddenEmpty": "{count} empty sessions hidden",
+    "session.showEmpty": "Show",
     "session.noSessions": "No sessions",
     "session.justNow": "Just now",
     "session.hoursAgo": "{count}h ago",
@@ -1308,6 +1344,10 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     "session.filter.assistant": "Assistant",
     "session.showReply": "Show GPT reply",
     "session.hideReply": "Hide GPT reply",
+    "session.process": "Execution details",
+    "session.process.progress": "Progress: {count}",
+    "session.process.thinking": "Reasoning: {count}",
+    "session.process.tools": "Tools: {count}",
     "session.filter.thinking": "Thinking",
     "session.totalMessages": "{count} messages",
     "session.export": "Export",
@@ -1318,6 +1358,7 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     "session.exportRecent": "Last {count}",
     "session.exportSince": "Start date",
     "session.exportMarkdown": "Download Markdown (.md)",
+    "session.exportPlainJsonl": "Export a plain JSONL copy (full recording, choose a new file)",
     "session.exportRawJsonl": "Export raw JSONL (.jsonl)",
     "session.exportingRaw": "Copying…",
     "session.rawExported": "Raw session JSONL exported",
@@ -1531,6 +1572,13 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     "hud.emptyTape": "Empty session",
     "hud.filterSpike": "Spikes",
     "hud.rangeSelected": "Selected #{start} ~ #{end}",
+    "hud.rangeMarked": "Selected",
+    "hud.rangeWillErase": "Will erase",
+    "hud.rangeSkipped": "Excluded",
+    "hud.rangeCount": "Will erase {count} of {total}",
+    "hud.rangeSize": "{total} messages",
+    "hud.rangeOnly": "Selected only",
+    "hud.rangeContext": "Show context",
     "hud.rangeTokens": "~{tokens} tokens",
     "hud.rangeEraseBtn": "Erase Selected",
     "hud.rangeErasing": "Erasing...",

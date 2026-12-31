@@ -77,6 +77,13 @@ impl DynamicPlan {
     }
 }
 
+// Lengths never set the high bit. A progress frame is exactly one u32,
+// sent before the one and only length-prefixed JSON response.
+pub const PROGRESS: u32 = 1 << 31;
+pub const STAGES: [&str; 9] = [
+    "checking", "backup", "archive", "unarchive", "recheck", "prepare", "database", "write", "verify",
+];
+
 pub const MAX_PLAN: usize = 32 * 1024;
 pub const MAX_REQUEST: usize = 208 * 1024;
 pub const MAX_REPLY: usize = 64 * 1024 * 1024;
@@ -128,6 +135,8 @@ pub enum Action {
         text: String,
         #[serde(default)]
         clear: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        additional: Vec<(String, String)>,
         #[serde(default)]
         release: bool,
     },
@@ -138,6 +147,18 @@ pub enum Action {
     },
     Probe {
         key: String,
+        #[serde(default)]
+        editing: bool,
+    },
+    TurnPlan { key: String },
+    DeleteTurns {
+        key: String,
+        digest: String,
+        turns: Vec<u32>,
+        #[serde(default)]
+        recompact: bool,
+        #[serde(default)]
+        release: bool,
     },
     Inspect {
         key: String,
@@ -171,18 +192,30 @@ impl Action {
                 old,
                 text,
                 clear,
+                additional,
                 release,
             } => {
                 hash(key)
-                    && (!*release || (!*clear && digest.is_none()))
+                    && (!*release || *clear || digest.is_none())
                     && digest.as_deref().map_or(!*clear, hash)
                     && matches!(role.as_str(), "user" | "assistant")
                     && !old.is_empty()
                     && if *clear { text.is_empty() } else { !text.trim().is_empty() }
                     && text != old
+                    && (additional.is_empty() || (*clear && additional.len() < 64
+                        && additional.iter().all(|(r, s)| {
+                            matches!(r.as_str(), "user" | "assistant")
+                                && !s.trim().is_empty() && s.len() <= 16384
+                        })
+                        && serde_json::to_vec(&(role, old, additional))
+                            .is_ok_and(|data| data.len() <= 192 * 1024)))
                     && old.len() <= 16384
                     && text.len() <= 16384
             }
+            Self::TurnPlan { key } => hash(key),
+            Self::DeleteTurns { key, digest, turns, .. } => hash(key) && hash(digest)
+                && (1..=64).contains(&turns.len()) && turns.iter().all(|n| *n < 2000)
+                && turns.windows(2).all(|w| w[0] < w[1]),
             Self::Restore {
                 key,
                 digest,
@@ -195,7 +228,7 @@ impl Action {
                 ..
             } => false,
             Self::Project { key }
-            | Self::Probe { key }
+            | Self::Probe { key, .. }
             | Self::Inspect { key }
             | Self::Window { key, .. }
             | Self::Detail { key } => key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),

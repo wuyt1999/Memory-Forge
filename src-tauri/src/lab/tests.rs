@@ -67,6 +67,7 @@ fn offline_debug_and_unified_dev_keep_distinct_storage_and_self_checks() {
 
 #[test]
 fn disabled_commands_and_unknown_commands_are_rejected() {
+    assert_eq!(allowed("personal_access"), cfg!(any(feature = "ssh-lab", feature = "personal")));
     assert_eq!(allowed("ssh_lab_remote"), live_ssh(true));
     assert_eq!(allowed("ssh_personal_config"), live_ssh(true));
     assert_eq!(allowed("ssh_live_trust"), live_ssh(true));
@@ -202,6 +203,26 @@ fn app_database_must_not_be_a_hard_link() {
     )
     .unwrap();
     assert!(check_profile(&profile).is_err());
+}
+
+#[test]
+fn persistent_packed_sample_is_editable_and_restorable_in_isolation() {
+    let f = Fixture::new();
+    f.lab.seed_packed().unwrap();
+    let settings = f.lab.settings(&Default::default());
+    let db = database::DbState::new(f.root.join("forge.db").to_str().unwrap()).unwrap();
+    database::init_tables(&db.conn.lock().unwrap()).unwrap();
+    let key = PACKED_SAMPLE;
+    let read = || service::session_detail(&db, &settings, "codex", key).unwrap();
+    let bytes = fs::read(f.lab.packed_path()).unwrap();
+    let question = &read().blocks[0];
+    assert!(question.editable);
+    service::session_edit_message(&db, &settings, "codex", &question.edit_target, "新的星空问题", key, Some(&question.content)).unwrap();
+    f.lab.seed_packed().unwrap();
+    assert_eq!(read().blocks[0].content, "新的星空问题");
+    let id = service::session_edit_log(&db, "codex", key).unwrap()[0].id;
+    service::session_restore_message(&db,&settings,"codex",id,key).unwrap();
+    assert_eq!(fs::read(f.lab.packed_path()).unwrap(),bytes);
 }
 
 #[test]

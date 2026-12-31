@@ -46,6 +46,48 @@ pub enum Error {
     SessionPath,
     #[error("Remote Python or the filesystem lacks required safety checks.")]
     SessionUnsupported,
+    #[error("Remote Zstandard support is unavailable.")]
+    ZstdUnavailable,
+    #[error("Compressed session exceeds the remote write limits.")]
+    ZstdLimit,
+    #[error("Unsafe turn boundaries or subsequent context compaction.")]
+    TurnBoundary,
+    #[error("Replay size exceeds the permitted budget.")]
+    ReplayLimit,
+    #[error("Could not verify Codex compaction.")]
+    RecompactFailed,
+    #[error("Native encrypted summary cannot be transferred safely. No model call or deletion.")]
+    ReplayOpaque,
+    #[error("Cannot split retained records safely. Check record sizes and tool pairs. No model call or deletion.")]
+    ReplaySegment,
+    #[error("Codex or its default profile is unavailable. Check the installation and permissions. Nothing deleted.")]
+    ReplayEnvironment,
+    #[error("Compaction timed out. Nothing deleted. Requests may have consumed tokens.")]
+    ReplayTimeout,
+    #[error("Codex compaction request failed. Check sign-in, provider and network. Nothing deleted. Usage may apply.")]
+    ReplayRequest,
+    #[error("Codex returned no verifiable text summary. Nothing deleted. Requests may have consumed tokens.")]
+    ReplaySummary,
+    #[error("Codex returned an encrypted summary that cannot be transferred safely. Nothing deleted. Usage may apply.")]
+    ReplayNativeResult,
+    #[error("Unsupported history database trigger.")]
+    TurnSchema,
+    #[error("This thread includes realtime items.")]
+    TurnRealtime,
+    #[error("History positions do not match this rollout.")]
+    TurnCoordinates,
+    #[error("Turn preview or history exceeds its limit ({0}).")]
+    TurnBytes(u64),
+    #[error("Turn preview or history exceeds its limit ({0}).")]
+    TurnRows(u64),
+    #[error("Turn preview or history exceeds its limit ({0}).")]
+    TurnLine(u64),
+    #[error("Turn preview or history exceeds its limit ({0}).")]
+    TurnCount(u64),
+    #[error("Turn preview or history exceeds its limit ({0}).")]
+    TurnHashes(u64),
+    #[error("Turn preview or history exceeds its limit ({0}).")]
+    TurnHistory(u64),
     #[error("Codex projection is busy, incompatible or inconsistent.")]
     ProjectionConflict,
     #[error("A previous Codex update needs reconciliation.")]
@@ -88,6 +130,8 @@ pub enum Error {
     UnknownSession,
     #[error("invalid or incomplete Codex JSONL")]
     InvalidRecording,
+    #[error("invalid Codex JSONL at line {0}")]
+    InvalidRecordingAt(u32),
     #[error("invalid SSH source binding")]
     InvalidBinding,
     #[error("dedicated WSL endpoint is not active")]

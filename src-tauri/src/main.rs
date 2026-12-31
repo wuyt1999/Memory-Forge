@@ -8,9 +8,13 @@ mod database;
 mod editor_targets;
 mod embedded_terminal;
 mod lab;
-#[cfg(feature = "personal")]
+#[cfg(all(windows, any(feature = "ssh-lab", feature = "personal")))]
+mod local_release;
+#[cfg(any(feature = "personal", feature = "ssh-lab"))]
 mod personal;
 mod platforms;
+#[cfg(test)]
+mod real_data_audit;
 mod session_service;
 mod session_transfer;
 mod settings;
@@ -242,15 +246,32 @@ fn session_batch_set_flag(
     session_service::session_batch_set_flag(&source.db, &platform, &session_keys, &flag, set)
 }
 
+#[cfg(all(windows, any(feature = "ssh-lab", feature = "personal")))]
 #[tauri::command]
-fn session_edit_message(
+async fn session_local_probe(source: SessionSource, platform: String, session_key: String) -> Result<local_release::Probe, String> {
+    if platform != "codex" { return Err("LOCAL_ACCESS_DENIED".into()); }
+    tauri::async_runtime::spawn_blocking(move || local_release::probe(&source, &session_key))
+        .await.map_err(|_| "本机会话检查未完成")?
+}
+
+#[tauri::command]
+async fn session_edit_message(
     source: SessionSource,
     platform: String,
     message_id: String,
     content: String,
     session_key: String,
     expected_content: Option<String>,
+    local_release: Option<String>,
 ) -> Result<(), String> {
+    #[cfg(all(windows, any(feature = "ssh-lab", feature = "personal")))]
+    if local_release::enabled(&source) && platform == "codex" {
+        return tauri::async_runtime::spawn_blocking(move || local_release::edit(
+            &source, &session_key, &message_id, expected_content.as_deref().ok_or("缺少原文")?,
+            &content, local_release.as_deref(),
+        )).await.map_err(|_| "未能确认保存结果，请刷新核对")?;
+    }
+    if local_release.is_some() { return Err("LOCAL_ACCESS_DENIED".into()); }
     session_service::session_edit_message(
         &source.db,
         &source.settings,
@@ -273,13 +294,50 @@ fn session_erase_tool_call(
 }
 
 #[tauri::command]
-fn session_erase_messages(
+async fn session_turn_plan(source: SessionSource, session_key: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move ||
+        platforms::codex::packed_write::turns::plan(&source.settings, &session_key)
+    ).await.map_err(|_| "无法生成轮次预览，请刷新核对")?
+}
+
+#[tauri::command]
+async fn session_delete_turns(
+    source: SessionSource,
+    session_key: String,
+    digest: String,
+    turns: Vec<usize>,
+    recompact: Option<bool>,
+    local_release: Option<String>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(all(windows, any(feature = "ssh-lab", feature = "personal")))]
+        if local_release::enabled(&source) {
+            return local_release::delete_with_context(&source, &session_key, &digest, &turns, local_release.as_deref(), recompact.unwrap_or(false));
+        }
+        if local_release.is_some() { return Err("LOCAL_ACCESS_DENIED".into()); }
+        platforms::codex::packed_write::turns::save_with_context(
+            &source.db, &source.settings, &session_key, &digest, &turns, None, recompact.unwrap_or(false),
+        )
+    }).await.map_err(|_| "未能确认整轮删除结果，请刷新核对")?
+}
+
+#[tauri::command]
+async fn session_erase_messages(
     source: SessionSource,
     platform: String,
     session_key: String,
     targets: Vec<session_service::EraseTarget>,
+    local_release: Option<String>,
 ) -> Result<session_service::BatchEraseResult, String> {
-    session_service::session_erase_messages(&source.db, &source.settings, &platform, &session_key, &targets)
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(all(windows, any(feature = "ssh-lab", feature = "personal")))]
+        if local_release::enabled(&source) {
+            if platform != "codex" { return Err("LOCAL_ACCESS_DENIED".into()); }
+            return local_release::erase(&source, &session_key, &targets, local_release.as_deref());
+        }
+        if local_release.is_some() { return Err("LOCAL_ACCESS_DENIED".into()); }
+        session_service::session_erase_messages(&source.db, &source.settings, &platform, &session_key, &targets)
+    }).await.map_err(|_| "未能确认批量清空结果，请刷新核对")?
 }
 
 #[tauri::command]
@@ -317,7 +375,12 @@ fn session_restore_message(
     edit_log_id: i64,
     session_key: String,
 ) -> Result<(), String> {
-    session_service::session_restore_message(&source.db, &source.settings, &platform, edit_log_id, &session_key)
+    let write = || session_service::session_restore_message(&source.db, &source.settings, &platform, edit_log_id, &session_key);
+    #[cfg(all(windows, any(feature = "ssh-lab", feature = "personal")))]
+    if local_release::enabled(&source) {
+        return local_release::direct(&source, &session_key, write);
+    }
+    write()
 }
 
 /// Ask the user where to save an export. The path never comes from the
@@ -351,6 +414,23 @@ fn pick_export_path(
         .map_err(|error| error.to_string())
 }
 
+/// Isolated editions only expose a local, user-selected plaintext copy.
+#[tauri::command]
+async fn codex_export_copy(
+    app: tauri::AppHandle,
+    source: SessionSource,
+    session_key: String,
+) -> Result<Option<session_transfer::RawJsonlExportResult>, String> {
+    let Some(output) = pick_export_path(&app, "codex-session.jsonl", "JSONL", "jsonl")? else {
+        return Ok(None);
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        session_transfer::export_raw_jsonl(
+            &source.settings, "codex", &session_key, &output.to_string_lossy(),
+        )
+    }).await.map_err(|e| e.to_string())?.map(Some)
+}
+
 /// Returns `None` when the user cancels the save dialog.
 #[tauri::command]
 async fn session_export_raw_jsonl(
@@ -377,7 +457,25 @@ async fn session_export_raw_jsonl(
     .map(Some)
 }
 
-/// Returns `false` when the user cancels the save dialog.
+// Selection export never opens a session file or accepts an output path from JS.
+#[tauri::command]
+async fn session_export_selection(
+    app: tauri::AppHandle,
+    default_name: String,
+    content: String,
+) -> Result<bool, String> {
+    use std::io::Write;
+    let Some(path) = pick_export_path(&app, &default_name, "Markdown", "md")? else {
+        return Ok(false);
+    };
+    if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
+        return Err("请选择新的 .md 文件".into());
+    }
+    let mut out = std::fs::File::create_new(path).map_err(|_| "无法创建文件，请选择新的文件名。")?;
+    out.write_all(content.as_bytes()).and_then(|_| out.sync_all()).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 #[tauri::command]
 async fn session_export_markdown(
     app: tauri::AppHandle,
@@ -555,7 +653,13 @@ fn main() {
 
             // Settings
             let state = app.state::<SharedSettingsState>();
-            settings::initialize(app.handle(), state.inner(), lab)?;
+            settings::initialize(
+                app.handle(),
+                state.inner(),
+                lab,
+                #[cfg(feature = "personal")]
+                smoke,
+            )?;
             shell::sync_close_to_tray_flag(settings::close_to_tray_enabled(state.inner()));
             if !isolated {
                 if let Err(error) = shell::setup_tray(app.handle()) {
@@ -604,7 +708,7 @@ fn main() {
         .invoke_handler(lab::guard(isolated, tauri::generate_handler![
             // Desktop
             app_bootstrap,
-            #[cfg(feature = "personal")]
+            #[cfg(any(feature = "personal", feature = "ssh-lab"))]
             personal::personal_access,
             #[cfg(not(feature = "ssh-live"))]
             sources::simulation::ssh_lab_control,
@@ -646,15 +750,21 @@ fn main() {
             session_set_alias,
             session_toggle_flag,
             session_batch_set_flag,
+            #[cfg(all(windows, any(feature = "ssh-lab", feature = "personal")))]
+            session_local_probe,
             session_edit_message,
             session_erase_tool_call,
             session_erase_messages,
+            session_turn_plan,
+            session_delete_turns,
             session_edit_log,
             session_delete_edit_log,
             session_clear_edit_logs,
             session_restore_message,
+            codex_export_copy,
             session_export_raw_jsonl,
             session_export_markdown,
+            session_export_selection,
             session_probe_jsonl_import,
             session_import_raw_jsonl,
             // Prompts

@@ -48,12 +48,12 @@ fn packed_projection_preserves_cross_frame_mirrors_and_tools() {
         .get_session_detail(&item.session_key, &HashMap::new())
         .unwrap();
     contract::assert_projection(&item, &detail);
+    assert!(item.session_key.ends_with("/a.jsonl"));
+    assert!(!platform.indexable_session(&item.session_key));
+    assert_eq!(detail.blocks[0].source_meta["compressed"], true);
     assert_eq!(item.source_label, "Zstd");
-    assert!(!item.editable && detail.commands.is_empty());
-    assert!(detail
-        .blocks
-        .iter()
-        .all(|b| !b.editable && b.edit_target.is_empty()));
+    assert!(item.editable && detail.commands.is_empty());
+    assert!(detail.blocks.iter().any(|b| b.editable && packed_write::is_target(&b.edit_target)));
     assert!(platform.matches_query(&item.session_key, "检查盆土"));
     assert!(platform
         .update_message(&format!("{}::1::0::text", item.session_key), "bad")
@@ -83,6 +83,44 @@ fn plain_wins_and_stale_keys_cannot_switch_format() {
         )
         .is_err());
     assert!(adapter.get_session_detail(&packed, &HashMap::new()).is_ok());
+}
+
+#[test]
+fn stable_key_survives_compression_and_refuses_stale_plain_writes() {
+    let f = Fixture::new();
+    let plain = f.path().with_extension("");
+    fs::write(&plain, contract::RECORD).unwrap();
+    let platform = f.platform();
+    let key = platform.list_session_keys().unwrap()[0].key.clone();
+    let aliases = HashMap::from([(key.clone(), "Pinned".to_owned())]);
+    let old = platform.get_session_detail(&key, &aliases).unwrap();
+    let target = &old.blocks.iter().find(|b| b.editable).unwrap().edit_target;
+    f.write(contract::RECORD);
+    fs::remove_file(&plain).unwrap();
+    let bytes = fs::read(f.path()).unwrap();
+    assert_eq!(platform.list_session_keys().unwrap()[0].key, key);
+    assert_eq!(platform.get_session_detail(&key, &aliases).unwrap().alias_title, "Pinned");
+    assert!(platform.update_message(target, "bad").is_err());
+    assert_eq!(fs::read(f.path()).unwrap(), bytes);
+    fs::write(&plain, contract::RECORD).unwrap();
+    assert!(platform.indexable_session(&key));
+    assert_eq!(platform.list_session_keys().unwrap().len(), 1);
+}
+
+#[test]
+fn empty_probe_keeps_unknown_corrupt_and_nonempty_sessions() {
+    let f = Fixture::new();
+    let a = f.platform();
+    for (name, data, empty) in [
+        ("meta", r#"{"type":"session_meta","payload":{"id":"a"}}"#, true),
+        ("broken", "{", false),
+        ("unknown", r#"{"type":"new_event"}"#, false),
+        ("normal", contract::RECORD, false),
+    ] {
+        let path = f.0.join("sessions").join(format!("{name}.jsonl"));
+        fs::write(&path, data).unwrap();
+        assert_eq!(a.is_empty_session(&encode_path_key(&path)), empty);
+    }
 }
 
 #[test]
@@ -144,7 +182,7 @@ fn service_search_archive_and_write_guards() {
             page.items[0].session_key.contains("archived_sessions"),
             archived
         );
-        assert!(!page.items[0].editable);
+        assert_eq!(page.items[0].editable, !archived);
     }
     let target = format!("{key}::0");
     assert!(session_service::session_edit_message(

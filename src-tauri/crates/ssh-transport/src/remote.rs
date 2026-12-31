@@ -36,6 +36,9 @@ struct Rollout {
     changed: bool,
     // A revised entry cannot share metadata with the initial directory scan.
     revised: bool,
+    // Only a verified write in this inventory can relax the recent-file delay.
+    #[cfg(windows)]
+    last_edit: Option<Box<inspection::RecentEdit>>,
     // After a denial, require a fresh prefix before trusting cached metadata again.
     denied: bool,
 }
@@ -64,7 +67,7 @@ pub struct Inventory {
     #[cfg(windows)]
     displayed: Option<(String, HashSet<[u8; 32]>)>,
     #[cfg(windows)]
-    checked: Option<(String, String, Vec<String>)>,
+    checked: Option<(String, String, Vec<String>, usize)>,
     cursors: [Option<stream::Cursor>; 2],
 }
 
@@ -140,6 +143,8 @@ impl Inventory {
                     prefix: None,
                     changed: false,
                     revised: false,
+                    #[cfg(windows)]
+                    last_edit: None,
                     denied: false,
                 });
             }

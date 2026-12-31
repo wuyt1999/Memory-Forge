@@ -13,6 +13,7 @@ use crate::platforms::{
     SessionListItem, SessionListResult,
 };
 use crate::settings::AppSettings;
+use crate::platforms::codex::packed_write;
 use crate::platforms::codex::metadata::{Catalog, Native};
 
 #[derive(Debug, Clone, Serialize)]
@@ -39,7 +40,7 @@ pub struct DashboardSummary {
     pub recent_sessions: Vec<SessionListItem>,
 }
 
-const DASHBOARD_PLATFORM_NAMES: [&str; 21] = [
+pub(crate) const DASHBOARD_PLATFORM_NAMES: [&str; 21] = [
     "claude",
     "codex",
     "opencode",
@@ -85,6 +86,7 @@ pub struct SessionListResponse {
     pub total: usize,
     pub items: Vec<SessionListItem>,
     pub search_index: SearchIndexStatus,
+    pub hidden_empty: usize,
 }
 
 #[derive(Debug, Default)]
@@ -198,7 +200,9 @@ fn dashboard_platform_summary(
     let favorites =
         database::get_flagged_keys(&db.conn, platform_name, "favorite").unwrap_or_default();
     let summary_cache = database::SessionSummaryCache::new(&db.conn);
-    let result = list_sessions_page(
+    let catalog = Catalog::for_source(platform_name, settings, None);
+    let (result, _) = list_sessions_page(
+        &catalog,
         adapter.as_ref(),
         &aliases,
         Some(50),
@@ -206,11 +210,12 @@ fn dashboard_platform_summary(
         &archived,
         &favorites,
         false,
+        settings.hide_empty_sessions,
         Some(&summary_cache),
     );
     let total = result.total;
     let mut items = result.items;
-    Catalog::for_source(platform_name, settings, None).decorate(&mut items, &mut HashMap::new());
+    catalog.decorate(&mut items, &mut HashMap::new());
     eprintln!(
         "[perf] dashboard({platform_name}) list ({total} active): {:?}",
         tp.elapsed()
@@ -241,6 +246,7 @@ pub fn session_list(
     #[cfg(feature = "personal")]
     if settings.codex_home.is_none() {
         return Ok(SessionListResponse {
+            hidden_empty: 0,
             codex_metadata: HashMap::new(),
             total: 0,
             items: Vec::new(),
@@ -260,6 +266,7 @@ pub fn session_list(
     eprintln!("[perf] session_list({platform}) init: {:?}", t0.elapsed());
 
     let has_query = query.map(|q| !q.trim().is_empty()).unwrap_or(false);
+    let hide_empty = settings.hide_empty_sessions && !show_archived;
 
     // Helper: filter by archive status and annotate favorites
     let apply_flags = |items: Vec<SessionListItem>,
@@ -304,6 +311,17 @@ pub fn session_list(
         };
         let mut all_items = apply_flags(result.items, &archived, &favorites, show_archived);
         catalog.decorate(&mut all_items, &mut codex_metadata);
+        let mut hidden_empty = 0;
+        if hide_empty {
+            all_items.retain(|item| {
+                let keep = item.favorite
+                    || !item.alias_title.is_empty()
+                    || codex_metadata.get(&item.session_key).is_some_and(|m| m.title.is_some())
+                    || !adapter.is_empty_session(&item.session_key);
+                hidden_empty += usize::from(!keep);
+                keep
+            });
+        }
         let mut matched_keys = HashSet::new();
         let mut filtered: Vec<SessionListItem> = all_items
             .iter()
@@ -394,12 +412,14 @@ pub fn session_list(
             total,
             items,
             search_index,
+            hidden_empty,
         })
     } else {
         let t1 = Instant::now();
         // For non-search: load enough to fill the page after filtering
         let summary_cache = database::SessionSummaryCache::new(&db.conn);
-        let mut page_result = list_sessions_page(
+        let (mut page_result, hidden_empty) = list_sessions_page(
+            &catalog,
             adapter.as_ref(),
             &aliases,
             limit,
@@ -407,6 +427,7 @@ pub fn session_list(
             &archived,
             &favorites,
             show_archived,
+            hide_empty,
             Some(&summary_cache),
         );
         eprintln!(
@@ -422,11 +443,13 @@ pub fn session_list(
             total: page_result.total,
             items: page_result.items,
             search_index,
+            hidden_empty,
         })
     }
 }
 
 fn list_sessions_page(
+    catalog: &Catalog,
     adapter: &dyn platforms::PlatformAdapter,
     aliases: &HashMap<String, String>,
     limit: Option<usize>,
@@ -434,8 +457,11 @@ fn list_sessions_page(
     archived: &HashSet<String>,
     favorites: &HashSet<String>,
     show_archived: bool,
+    hide_empty: bool,
     summary_cache: Option<&database::SessionSummaryCache<'_>>,
-) -> SessionListResult {
+) -> (SessionListResult, usize) {
+    let hide_empty = hide_empty && !show_archived;
+    let mut hidden_empty = 0;
     if let Some(mut keys) = adapter.list_session_keys() {
         keys.retain(|item| {
             let is_archived = archived.contains(&item.key);
@@ -445,6 +471,16 @@ fn list_sessions_page(
                 !is_archived
             }
         });
+        if hide_empty {
+            keys.retain(|item| {
+                let keep = favorites.contains(&item.key)
+                    || aliases.contains_key(&item.key)
+                    || !adapter.is_empty_session(&item.key)
+                    || catalog.resolve(&item.session_id, &item.key, "").title.is_some();
+                hidden_empty += usize::from(!keep);
+                keep
+            });
+        }
         keys.sort_by(|a, b| {
             favorites
                 .contains(&b.key)
@@ -474,7 +510,7 @@ fn list_sessions_page(
             .collect();
         let items = group_session_items(items);
 
-        return SessionListResult { total, items };
+        return (SessionListResult { total, items }, hidden_empty);
     }
 
     let mut items = adapter
@@ -495,6 +531,16 @@ fn list_sessions_page(
             item
         })
         .collect();
+    if hide_empty {
+        items.retain(|item| {
+            let keep = item.favorite
+                || !item.alias_title.is_empty()
+                || !adapter.is_empty_session(&item.session_key)
+                || catalog.resolve(&item.session_id, &item.session_key, &item.cwd).title.is_some();
+            hidden_empty += usize::from(!keep);
+            keep
+        });
+    }
     items.sort_by(|a, b| b.favorite.cmp(&a.favorite));
 
     let items = group_session_items(items);
@@ -503,7 +549,7 @@ fn list_sessions_page(
     let end = limit.map(|l| (start + l).min(total)).unwrap_or(total);
     let page = items[start..end].to_vec();
 
-    SessionListResult { total, items: page }
+    (SessionListResult { total, items: page }, hidden_empty)
 }
 
 fn session_key_graph(keys: &[SessionKey]) -> (Vec<usize>, Vec<Vec<usize>>) {
@@ -690,7 +736,7 @@ fn schedule_content_index_warmup(
     // Packed Codex files are searched on demand, never marked as indexed.
     let mut session_keys = session_keys;
     if platform == "codex" {
-        session_keys.retain(|session| !session.key.ends_with(".jsonl.zst"));
+        session_keys.retain(|session| adapter.indexable_session(&session.key));
     }
     let total = session_keys.len();
     let job_key = format!("{db_path}\u{1f}{platform}");
@@ -732,7 +778,7 @@ fn schedule_content_index_warmup(
         let index = database::SessionContentIndex::new(&db.conn);
         let mut indexed = 0usize;
         for session_key in session_keys {
-            #[cfg(feature = "personal")]
+            #[cfg(any(feature = "personal", feature = "ssh-lab"))]
             if settings.revoked.load(std::sync::atomic::Ordering::Acquire) { break; }
             if adapter.warm_content_index(&session_key.key, Some(&index)) {
                 indexed += 1;
@@ -912,6 +958,10 @@ pub fn session_edit_message(
         }
     }
 
+    if platform == "codex" && packed_write::is_target(edit_target) {
+        return packed_write::save(db, settings, session_key, edit_target, content,
+            expected_content.ok_or(STALE_MESSAGE_ERROR)?, None);
+    }
     let old_content = adapter.update_message_checked(edit_target, content, expected_content)?;
     if let Err(error) = database::insert_edit_log(
         &db.conn,
@@ -1003,6 +1053,11 @@ pub fn session_erase_messages(
         crate::lab::check_target(settings, session_key, &target.edit_target)?;
     }
     let total = targets.len();
+    if platform == "codex" {
+        packed_write::erase(db, settings, session_key, targets)?;
+        refresh_codex_index(db, adapter.as_ref(), platform, session_key);
+        return Ok(BatchEraseResult { erased: total, total, error: None });
+    }
     if POSITIONAL_EDIT_PLATFORMS.contains(&platform) {
         let detail = adapter.get_session_detail(session_key, &HashMap::new())?;
         let unchanged = targets.iter().all(|target| {
@@ -1090,6 +1145,19 @@ pub fn session_restore_message(
 ) -> Result<(), String> {
     let log =
         database::get_edit_log_by_id_for_session(&db.conn, edit_log_id, platform, session_key)?;
+    if platform == "codex" {
+        if let Some(version) = log.edit_target.strip_prefix(&format!("{session_key}::turns:")) {
+            return packed_write::turns::save_turns(db, settings, session_key, version, &[], Some(edit_log_id));
+        }
+    }
+    if platform == "codex" && (packed_write::is_target(&log.edit_target)
+        || log.edit_target.starts_with(&format!("{session_key}::jsonl:"))) {
+        let adapter = platforms::get_adapter(platform, settings)?;
+        packed_write::save(db, settings, session_key, &log.edit_target,
+            &log.old_content, &log.new_content, Some(edit_log_id))?;
+        refresh_codex_index(db, adapter.as_ref(), platform, session_key);
+        return Ok(());
+    }
     if let Some(tool_call_id) = log.edit_target.strip_prefix(TOOL_EDIT_TARGET_PREFIX) {
         let adapter = platforms::get_adapter(platform, settings)?;
         let restore_record = (!log.old_content.is_empty()).then_some(log.old_content.as_str());
@@ -1604,5 +1672,99 @@ mod tests {
         for platform in crate::platforms::BACKUP_WRITE_PLATFORMS {
             assert!(DASHBOARD_PLATFORM_NAMES.contains(platform), "{platform}");
         }
+    }
+
+    #[test]
+    fn empty_sessions_are_hidden_unless_favorited_or_renamed() {
+        let root = std::env::var_os("MEMORY_FORGE_TEST_TMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("memory-forge-hide-empty-{}", Uuid::new_v4()));
+        let grok_home = root.join("grok-home");
+        let workspace = grok_home.join("sessions").join("C%3A%5Cwork");
+        let write = |id: &str, updated_at: &str, user_line: &str| {
+            let dir = workspace.join(id);
+            fs::create_dir_all(&dir).expect("create session dir");
+            fs::write(
+                dir.join("summary.json"),
+                json!({"info": {"id": id, "cwd": "C:\\work"}, "updated_at": updated_at})
+                    .to_string(),
+            )
+            .expect("write summary");
+            fs::write(
+                dir.join("chat_history.jsonl"),
+                format!(
+                    "{}\n{user_line}\n",
+                    r#"{"type":"system","content":"You are Grok."}"#
+                ),
+            )
+            .expect("write chat");
+        };
+        let synthetic = r#"{"type":"user","content":"context","synthetic_reason":"context"}"#;
+        write(
+            "real",
+            "2026-12-20T04:00:00Z",
+            r#"{"type":"user","content":"Please fix it","prompt_index":0}"#,
+        );
+        write("stub-plain", "2026-12-20T03:00:00Z", synthetic);
+        write("stub-renamed", "2026-12-20T02:00:00Z", synthetic);
+        write("stub-favorite", "2026-12-20T01:00:00Z", synthetic);
+
+        let db_path = root.join("memory-forge.db");
+        let db = DbState::new(db_path.to_string_lossy().as_ref()).expect("open db");
+        {
+            let conn = db.conn.lock().expect("db lock");
+            database::init_tables(&conn).expect("init tables");
+        }
+        session_set_alias(&db, "grok", "C%3A%5Cwork::stub-renamed", "Keep me")
+            .expect("set alias");
+        session_toggle_flag(&db, "grok", "C%3A%5Cwork::stub-favorite", "favorite")
+            .expect("favorite");
+        let mut settings = AppSettings {
+            grok_home: Some(grok_home.to_string_lossy().into_owned()),
+            ..AppSettings::default()
+        };
+        let ids = |response: &SessionListResponse| {
+            let mut ids: Vec<String> = response
+                .items
+                .iter()
+                .map(|item| item.session_id.clone())
+                .collect();
+            ids.sort();
+            ids
+        };
+
+        let hidden = session_list(&db, &settings, "grok", None, Some(50), 0, false)
+            .expect("list with empty sessions hidden");
+        assert_eq!(ids(&hidden), ["real", "stub-favorite", "stub-renamed"]);
+        assert_eq!(hidden.total, 3);
+        assert_eq!(hidden.hidden_empty, 1);
+
+        let searched = session_list(&db, &settings, "grok", Some("work"), Some(50), 0, false)
+            .expect("search with empty sessions hidden");
+        assert_eq!(ids(&searched), ["real", "stub-favorite", "stub-renamed"]);
+        assert_eq!(searched.hidden_empty, 1);
+
+        let (summary, _) =
+            dashboard_platform_summary(db_path.to_string_lossy().as_ref(), &settings, "grok")
+                .expect("dashboard summary");
+        assert_eq!(summary.count, 3);
+
+        session_toggle_flag(&db, "grok", "C%3A%5Cwork::stub-plain", "archived").expect("archive");
+        let archived = session_list(&db, &settings, "grok", None, Some(50), 0, true)
+            .expect("archived list");
+        assert_eq!(ids(&archived), ["stub-plain"]);
+        assert_eq!(archived.hidden_empty, 0);
+        session_toggle_flag(&db, "grok", "C%3A%5Cwork::stub-plain", "archived")
+            .expect("unarchive");
+
+        settings.hide_empty_sessions = false;
+        let shown = session_list(&db, &settings, "grok", None, Some(50), 0, false)
+            .expect("list with empty sessions shown");
+        assert_eq!(shown.total, 4);
+        assert_eq!(shown.hidden_empty, 0);
+
+        drop(db);
+        fs::remove_dir_all(root).ok();
     }
 }

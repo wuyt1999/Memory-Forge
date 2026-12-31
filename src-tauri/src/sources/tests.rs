@@ -22,6 +22,13 @@ impl Fixture {
         Self { root, sources }
     }
 
+    fn local_lab(&self) -> Lab {
+        let mut lab = Lab::mock(&self.root.join("lab"), self.sources.entries[0].info.clone()).unwrap();
+        lab.mock_info = None;
+        lab.validate().unwrap();
+        lab
+    }
+
     fn get(&self, id: &str) -> SessionSource {
         self.sources
             .resolve(
@@ -234,4 +241,106 @@ fn aliases_flags_dashboard_and_content_indexes_are_scoped() {
             .len(),
         2
     );
+}
+
+#[cfg(feature = "ssh-lab")]
+#[test]
+fn dev_local_separates_default_folder_fixtures_backups_and_history() {
+    use crate::personal::{dev_snapshot, DEV_LOCAL};
+    use crate::platforms::codex::encode_path_key;
+    let mut f = Fixture::new();
+    let data = f.root.join("dev");
+    fs::create_dir(&data).unwrap();
+    let base = Arc::new(DbState::new(data.join("memory-forge.db").to_str().unwrap()).unwrap());
+    f.sources.entries[0].db = base.clone();
+    let lab = f.local_lab();
+    let fixture = lab.home.join(KEY);
+    let original = fs::read(&fixture).unwrap();
+    let home = f.root.join("device");
+    fs::create_dir_all(home.join("sessions")).unwrap();
+    let file = home.join(KEY);
+    fs::write(&file, &original).unwrap();
+    let key = encode_path_key(&file);
+    let args = json!({"sourceId": DEV_LOCAL, "platform": "codex", "sessionKey": key});
+    let mut saved = lab.settings(&AppSettings::default());
+    let grant = |path: &Path, writable: bool| {
+        Some(serde_json::from_value(json!({"home":path,"writable":writable})).unwrap())
+    };
+    let resolve = |cmd, value: &Value, s: &AppSettings| f.sources.resolve(cmd, value, s.clone());
+    let catalog = |s: &AppSettings| dev_snapshot(s, f.sources.catalog().0, &data).1;
+    assert!(!catalog(&saved)[0].can_browse);
+    assert!(resolve("session_list", &args, &saved).is_err());
+    crate::personal::default_local(&mut saved, &f.root.join("missing"));
+    assert!(saved.local_access.is_none());
+    crate::personal::default_local(&mut saved, &home);
+    assert!(catalog(&saved)[0].can_edit);
+    let default_source = resolve("session_detail", &args, &saved).unwrap();
+    assert_eq!(default_source.settings.codex_home.as_deref(), home.to_str());
+    assert_eq!(saved.lab.as_ref().unwrap().home, lab.home);
+    saved.local_access = Some(serde_json::from_value(json!({"home": null, "writable": false})).unwrap());
+    crate::personal::default_local(&mut saved, &home);
+    assert!(!catalog(&saved)[0].can_browse);
+    for path in [&lab.home, &data, &f.root.join("missing")] {
+        saved.local_access = grant(path, true);
+        assert!(resolve("session_detail", &args, &saved).is_err());
+    }
+    saved.local_access = grant(&home, false);
+    crate::personal::default_local(&mut saved, &home);
+    let sources = catalog(&saved);
+    assert!(sources[0].can_browse && !sources[0].can_edit && sources[1].can_edit);
+    let device = resolve("session_detail", &args, &saved).unwrap();
+    assert!(!Arc::ptr_eq(&base, &device.db));
+    assert!(!service::session_detail(&device.db, &device.settings, "codex", &key)
+        .unwrap().blocks[0].editable);
+    assert!(resolve("session_edit_message", &args, &saved).is_err());
+    assert!(resolve("session_restore_message", &args, &saved).is_err());
+    saved.local_access = grant(&home, true);
+    let mut foreign = args.clone();
+    foreign["sessionKey"] = json!(encode_path_key(&fixture));
+    assert!(resolve("session_detail", &foreign, &saved).is_err());
+    foreign["sessionKey"] = json!(key);
+    foreign["sourceId"] = json!("local");
+    assert!(resolve("session_detail", &foreign, &saved).is_err());
+    assert!(resolve("session_list", &json!({}), &saved).unwrap().settings.lab.is_some());
+    let device = resolve("session_edit_message", &args, &saved).unwrap();
+    let read = |key| service::session_detail(&device.db, &device.settings, "codex", key).unwrap();
+    let packed = home.join("sessions/other.jsonl.zst");
+    let compressed = zstd::stream::encode_all(&original[..], 1).unwrap();
+    fs::write(&packed, &compressed).unwrap();
+    let logical = encode_path_key(&packed).trim_end_matches(".zst").to_owned();
+    let list = service::session_list(&device.db, &device.settings, "codex", None, None, 0, false).unwrap();
+    assert_eq!(list.items.len(), 2);
+    for session in [&key, &logical] {
+        let block = &read(session).blocks[0];
+        assert!(block.editable);
+        let write = json!({"sourceId":DEV_LOCAL,"platform":"codex","sessionKey":session,
+                           "messageId":block.edit_target});
+        resolve("session_edit_message", &write, &saved).unwrap();
+        service::session_edit_message(&device.db, &device.settings, "codex", &block.edit_target,
+            "updated", session, Some(&block.content)).unwrap();
+        assert_eq!(read(session).blocks[0].content, "updated");
+        let log = service::session_edit_log(&device.db, "codex", session).unwrap();
+        service::session_restore_message(&device.db, &device.settings, "codex", log[0].id, session).unwrap();
+    }
+    assert_eq!(fs::read_dir(data.join("local-codex-backups")).unwrap().count(), 4);
+    assert_eq!(fs::read(&file).unwrap(), original);
+    assert_eq!(fs::read(&packed).unwrap(), compressed);
+    let b = &read(&logical).blocks[0];
+    let mut request = json!({"sourceId":DEV_LOCAL, "platform":"codex", "sessionKey":logical,
+        "targets":[{"editTarget":b.edit_target, "expectedContent":b.content}]});
+    resolve("session_erase_messages", &request, &saved).unwrap();
+    request["targets"][0]["editTarget"] = json!("bad");
+    assert!(resolve("session_erase_messages", &request, &saved).is_err());
+    let targets = [service::EraseTarget {
+        edit_target: b.edit_target.clone(),
+        expected_content: b.content.clone(),
+    }];
+    service::session_erase_messages(&device.db, &device.settings, "codex", &logical, &targets).unwrap();
+    let log = service::session_edit_log(&device.db, "codex", &logical).unwrap();
+    service::session_restore_message(&device.db, &device.settings, "codex", log[0].id, &logical).unwrap();
+    assert_eq!(fs::read(&packed).unwrap(), compressed);
+    assert_eq!(fs::read(&fixture).unwrap(), original);
+    saved.revoked.store(true, std::sync::atomic::Ordering::Release);
+    assert!(service::session_detail(&device.db, &device.settings, "codex", &key).is_err());
+    assert!(resolve("session_detail", &args, &saved).is_err());
 }

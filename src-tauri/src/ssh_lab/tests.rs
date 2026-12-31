@@ -1209,6 +1209,17 @@ fn transactions_reject_raw_paths_unbound_sources_and_oversized_text() {
     assert!(!valid(&clear));
     clear["clear"] = json!(true);
     assert!(valid(&clear));
+    let mut batch = clear.clone();
+    batch["additional"] = json!([["assistant", "second"]]);
+    batch["release"] = json!(true);
+    assert!(valid(&batch));
+    batch["clear"] = json!(false);
+    batch["text"] = json!("changed");
+    assert!(!valid(&batch));
+    batch["additional"] = json!(vec![["user", "text"]; 64]);
+    batch["clear"] = json!(true);
+    batch["text"] = json!("");
+    assert!(!valid(&batch));
     let mut unbound = clear.clone();
     unbound.as_object_mut().unwrap().remove("digest");
     assert!(!valid(&unbound));
@@ -1279,9 +1290,18 @@ fn destructive_actions_require_valid_digests_and_live_sources() {
     let key = "a".repeat(64);
     let digest = "b".repeat(64);
     let backend = Fixture::new("destructive");
+    for turns in [json!([]), json!([1,1]), json!([2000]), json!(vec![1;65])] {
+        let action: Action = serde_json::from_value(json!({
+            "op":"deleteTurns", "key":key, "digest":digest, "turns":turns
+        })).unwrap();
+        assert!(!action.valid());
+    }
     for mut value in [
         json!({"op":"edit","key":key,"digest":digest,"role":"user","old":"before","text":"","clear":true}),
+        json!({"op":"edit","key":key,"digest":digest,"role":"user","old":"before","text":"","clear":true,"release":true}),
         json!({"op":"restore","key":key,"digest":digest,"backup":"c".repeat(64)}),
+        json!({"op":"deleteTurns","key":key,"digest":digest,"turns":[0,2]}),
+        json!({"op":"deleteTurns","key":key,"digest":digest,"turns":[0,2],"release":true}),
     ] {
         let action: Action = serde_json::from_value(value.clone()).unwrap();
         assert!(action.valid());
@@ -1290,11 +1310,11 @@ fn destructive_actions_require_valid_digests_and_live_sources() {
         value.as_object_mut().unwrap().remove("digest");
         assert!(!serde_json::from_value::<Action>(value).is_ok_and(|a| a.valid()));
     }
-    let release_clear: Action = serde_json::from_value(json!({
+    let release_with_digest: Action = serde_json::from_value(json!({
         "op":"edit","key":key,"digest":digest,"role":"user",
-        "old":"before","text":"","clear":true,"release":true
+        "old":"before","text":"new","release":true
     })).unwrap();
-    assert!(!release_clear.valid());
+    assert!(!release_with_digest.valid());
     let invalid: Action =
         serde_json::from_value(json!({"op":"restore","key":"x","digest":"y","backup":"z"}))
             .unwrap();

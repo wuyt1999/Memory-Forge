@@ -21,13 +21,33 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+#[cfg(not(test))]
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+#[cfg(not(test))]
 static BACKUP_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+// Each isolated desktop test owns its backup directory. A global OnceLock
+// would make parallel fixtures write to a different, possibly deleted tree.
+#[cfg(test)]
+thread_local! {
+    static FIXTURE_ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+fn current_backup_root() -> Option<PathBuf> {
+    #[cfg(test)]
+    { FIXTURE_ROOT.with(|root| root.borrow().clone()) }
+    #[cfg(not(test))]
+    { BACKUP_ROOT.get().cloned() }
+}
+#[cfg(not(test))]
+pub(crate) fn backup_root() -> Option<&'static Path> {
+    BACKUP_ROOT.get().map(PathBuf::as_path)
+}
 const MAX_BACKUPS_PER_FILE: usize = 3;
 
 thread_local! {
@@ -59,6 +79,9 @@ fn claim_backup(path: &Path) -> bool {
 /// Where pre-edit copies of session files are kept. Set once at startup;
 /// backups are skipped while it is unset.
 pub fn set_backup_root(path: PathBuf) {
+    #[cfg(test)]
+    FIXTURE_ROOT.with(|root| *root.borrow_mut() = Some(path));
+    #[cfg(not(test))]
     let _ = BACKUP_ROOT.set(path);
 }
 
@@ -113,7 +136,7 @@ impl SourceSnapshot {
     }
 
     pub fn replace(self, new_bytes: &[u8]) -> Result<(), String> {
-        self.replace_with_backup_root(new_bytes, BACKUP_ROOT.get().map(PathBuf::as_path))
+        self.replace_with_backup_root(new_bytes, current_backup_root().as_deref())
     }
 
     fn replace_with_backup_root(
@@ -552,6 +575,14 @@ impl JsonlEditor {
         self.lines.len()
     }
 
+    pub(super) fn original_offset(&self, raw_index: usize) -> Option<usize> {
+        self.lines.get(raw_index).map(|line| line.start)
+    }
+
+    pub(super) fn original_len(&self) -> usize {
+        self.text.len()
+    }
+
     /// Current text of a line, edits included.
     pub fn line(&self, raw_index: usize) -> Option<&str> {
         let line = self.lines.get(raw_index)?;
@@ -679,7 +710,7 @@ impl JsonlEditor {
     }
 
     pub fn commit(self) -> Result<(), String> {
-        self.commit_with_root(BACKUP_ROOT.get().map(PathBuf::as_path))
+        self.commit_with_root(current_backup_root().as_deref())
     }
 
     pub(crate) fn commit_with_root(mut self, root: Option<&Path>) -> Result<(), String> {

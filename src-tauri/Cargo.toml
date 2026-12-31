@@ -1,6 +1,6 @@
 [package]
 name = "memory-forge"
-version = "4.0.0-beta.1"
+version = "4.0.0"
 description = "Memory Forge — Local AI Session Manager"
 authors = ["VoidCraft"]
 edition = "2021"
@@ -16,7 +16,7 @@ memory-forge-session-core = { path = "crates/session-core" }
 memory-forge-ssh-profile = { path = "crates/ssh-profile" }
 tauri = { version = "2.10.3", features = ["tray-icon"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 tauri-plugin-autostart = "2.5.1"
 tauri-plugin-single-instance = "2.4.0"
 tauri-plugin-dialog = "2"
@@ -35,11 +35,21 @@ zstd = "0.13"
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1"
+uds_windows = { version = "1.2.1", optional = true }
+ring = { version = "0.17", optional = true }
+windows-sys = { version = "0.61", optional = true, features = [
+    "Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_IO",
+    "Win32_System_RestartManager", "Win32_System_Threading",
+] }
 
 [features]
 lab-standalone = ["custom-protocol"]
-personal = ["ssh-live"]
+personal = ["ssh-live", "dep:uds_windows", "dep:ring", "dep:windows-sys"]
 ssh-live = ["custom-protocol", "dep:tokio"]
-ssh-lab = ["lab-standalone", "dep:tokio"]
+ssh-lab = ["lab-standalone", "dep:tokio", "dep:uds_windows", "dep:ring", "dep:windows-sys"]
 # This feature is used for production builds or when a dev server is not specified, DO NOT REMOVE!!
 custom-protocol = ["tauri/custom-protocol"]
+
+# Whole-turn writes hash the source, backup and readback even in Dev.
+[profile.dev.package.sha2]
+opt-level = 3

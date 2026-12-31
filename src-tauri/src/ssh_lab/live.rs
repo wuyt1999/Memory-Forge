@@ -39,6 +39,7 @@ impl Backend {
                 execute: false,
             },
             tx,
+            None,
         ))
         .map_err(|_| "SSH_INTERNAL")?;
         drop(jobs);

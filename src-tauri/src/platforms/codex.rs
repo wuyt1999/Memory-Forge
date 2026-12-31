@@ -24,6 +24,11 @@ use super::{
 
 pub(crate) mod metadata;
 mod packed;
+mod summary;
+mod mirrors;
+mod packed_projection;
+pub(crate) mod packed_write;
+pub(crate) use packed::export_copy;
 
 pub(super) fn home(settings: &crate::settings::AppSettings, user: &Path) -> PathBuf {
     settings.codex_home.as_ref().map(PathBuf::from)
@@ -33,20 +38,34 @@ pub(super) fn home(settings: &crate::settings::AppSettings, user: &Path) -> Path
 #[cfg(test)]
 mod packed_tests;
 #[cfg(test)]
-mod reload_tests;
+mod packed_write_tests;
+#[cfg(test)]
+pub(crate) mod reload_tests;
 #[cfg(test)]
 mod edit_tests;
 use packed::is_packed;
 
 pub struct CodexPlatform {
-    #[cfg(feature = "personal")]
+    #[cfg(any(feature = "personal", feature = "ssh-lab"))]
     pub(super) grant_write: bool,
-    #[cfg(feature = "personal")]
+    #[cfg(feature = "ssh-lab")]
+    pub(super) dev_backup: Option<PathBuf>,
+    #[cfg(any(feature = "personal", feature = "ssh-lab"))]
     pub(super) revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     native_archives: Vec<PathBuf>,
     lab: Option<crate::lab::Lab>,
     sessions_root: PathBuf,
     project_root: Option<PathBuf>,
+}
+
+// Never fall through to a second file on permission errors or for writes.
+pub(crate) fn recording_path(key: &Path, edit: bool) -> PathBuf {
+    if !edit && key.extension().is_some_and(|e| e == "jsonl")
+        && key.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return key.with_extension("jsonl.zst");
+    }
+    key.to_owned()
 }
 
 fn fallback_id(path: &Path) -> &str {
@@ -57,9 +76,11 @@ fn fallback_id(path: &Path) -> &str {
 impl CodexPlatform {
     pub fn new(codex_home: PathBuf, project_root: Option<PathBuf>) -> Self {
         Self {
-            #[cfg(feature = "personal")]
-            grant_write: false,
-            #[cfg(feature = "personal")]
+            #[cfg(any(feature = "personal", feature = "ssh-lab"))]
+            grant_write: !cfg!(feature = "personal"),
+            #[cfg(feature = "ssh-lab")]
+            dev_backup: None,
+            #[cfg(any(feature = "personal", feature = "ssh-lab"))]
             revoked: Default::default(),
             native_archives: Vec::new(),
             lab: None,
@@ -72,17 +93,26 @@ impl CodexPlatform {
         Self {
             sessions_root: lab.home.join("sessions"),
             project_root: None,
-            #[cfg(feature = "personal")]
-            grant_write: false,
-            #[cfg(feature = "personal")]
+            #[cfg(any(feature = "personal", feature = "ssh-lab"))]
+            grant_write: !cfg!(feature = "personal"),
+            #[cfg(feature = "ssh-lab")]
+            dev_backup: None,
+            #[cfg(any(feature = "personal", feature = "ssh-lab"))]
             revoked: Default::default(),
             native_archives: Vec::new(),
             lab: Some(lab),
         }
     }
 
+    fn uses_local_grant(&self) -> bool {
+        #[cfg(feature = "ssh-lab")]
+        return self.dev_backup.is_some();
+        #[cfg(not(feature = "ssh-lab"))]
+        cfg!(feature = "personal")
+    }
+
     fn can_edit(&self) -> bool {
-        #[cfg(feature = "personal")]
+        #[cfg(any(feature = "personal", feature = "ssh-lab"))]
         if !self.grant_write || self.revoked.load(std::sync::atomic::Ordering::Acquire) { return false; }
         self.lab
             .as_ref()
@@ -91,18 +121,30 @@ impl CodexPlatform {
     }
 
     fn key(&self, path: &Path) -> String {
-        self.lab.as_ref().map_or_else(|| encode_path_key(path), |lab| lab.key(path))
+        if let Some(lab) = &self.lab {
+            return lab.key(path);
+        }
+        let physical = encode_path_key(path);
+        physical.strip_suffix(".jsonl.zst")
+            .map_or_else(|| physical.clone(), |stem| format!("{stem}.jsonl"))
     }
 
-    fn resolve(&self, key: &str) -> Result<PathBuf, String> {
-        #[cfg(feature = "personal")]
+    pub(crate) fn resolve(&self, key: &str) -> Result<PathBuf, String> {
+        #[cfg(any(feature = "personal", feature = "ssh-lab"))]
         if self.revoked.load(std::sync::atomic::Ordering::Acquire) { return Err("LOCAL_ACCESS_DENIED".into()); }
         match &self.lab {
             Some(lab) => lab.resolve_path(key),
             None => {
-                let path = PathBuf::from(key);
-                #[cfg(feature = "personal")]
-                crate::personal::check_record(self.sessions_root.parent().ok_or("Missing root")?, &path, false)?;
+                #[cfg(any(feature = "personal", feature = "ssh-lab"))]
+                let path = if self.uses_local_grant() {
+                    crate::personal::record_path(
+                        self.sessions_root.parent().ok_or("Missing root")?, Path::new(key), false,
+                    )?
+                } else {
+                    recording_path(Path::new(key), false)
+                };
+                #[cfg(not(any(feature = "personal", feature = "ssh-lab")))]
+                let path = recording_path(Path::new(key), false);
                 if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
                     return Err("Unavailable Codex recording. Refresh the list.".into());
                 }
@@ -127,6 +169,15 @@ impl CodexPlatform {
     fn is_archived(&self, path: &Path) -> bool {
         self.lab.is_none() && self.archive_root().canonicalize().is_ok_and(|root|
             path.canonicalize().is_ok_and(|p| p.starts_with(root)))
+    }
+
+    fn can_cut_packed(&self, path: &Path) -> bool {
+        self.can_edit() && is_packed(path) && !packed::sample(path) && !self.is_archived(path)
+            && self.lab.as_ref().is_none_or(|lab| lab.mock_info.is_none())
+    }
+
+    fn can_pack(&self, path: &Path) -> bool {
+        self.can_cut_packed(path) && path.metadata().is_ok_and(|m| m.len() <= packed_write::MAX_FILE)
     }
 
     fn writable(&self, path: &Path) -> bool {
@@ -487,7 +538,14 @@ impl PlatformAdapter for CodexPlatform {
         let path = &self.resolve(session_key)?;
         let alias = alias_map.get(session_key).cloned().unwrap_or_default();
         if is_packed(path) {
-            return packed::detail(path, session_key, alias, cancelled);
+            return packed::detail(path, session_key, alias, cancelled, self.can_pack(path) && self.key(path) == session_key);
+        }
+        if path.metadata().is_ok_and(|m| m.len() > packed_write::MAX_TEXT as u64) {
+            let mut detail = packed::detail(path, session_key, alias, cancelled, self.writable(path))?;
+            if !self.uses_local_grant() && self.lab.is_none() && !self.is_archived(path) {
+                detail.commands = build_commands("codex", &detail.session_id);
+            }
+            return Ok(detail);
         }
         let lines = self.read_jsonl(path);
         let mut detail = parser::detail(&lines, session_key, fallback_id(path), alias);
@@ -508,7 +566,7 @@ impl PlatformAdapter for CodexPlatform {
                 }
             }
         }
-        if !cfg!(feature = "personal") && self.lab.is_none() && !self.is_archived(path) {
+        if !self.uses_local_grant() && self.lab.is_none() && !self.is_archived(path) {
             detail.commands = build_commands("codex", &detail.session_id);
         }
         Ok(detail)
@@ -533,132 +591,65 @@ impl PlatformAdapter for CodexPlatform {
         if !self.writable(path) {
             return Err("Read-only session source".into());
         }
-        let line_index: usize = parts[1]
-            .parse()
-            .map_err(|error| format!("Invalid line index: {error}"))?;
-        // Block line indices count the rows `read_jsonl` yields, which skips
-        // blank and unparsable lines.
         let mut editor = JsonlEditor::open(path)?;
-        let parsed_lines = editor.parsed_line_indices().to_vec();
-        let Some(&raw_index) = parsed_lines.get(line_index) else {
-            return Err("Line index out of range".to_string());
-        };
-        let direct_event = parts.len() == 2;
-        let content_index: usize = if direct_event {
-            0
-        } else {
-            parts[2]
-                .parse()
-                .map_err(|error| format!("Invalid content index: {error}"))?
-        };
-        let field_name = if direct_event { "" } else { parts[3] };
-
-        let (old_content, role, ordinal) = editor.edit_line(raw_index, |row| {
-            let ordinal = row.get("ordinal").and_then(Value::as_i64);
-            let Some(payload) = row.get_mut("payload") else {
-                return Err("Missing payload".to_string());
-            };
-
-            if direct_event {
-                let role = match payload.get("type").and_then(Value::as_str) {
-                    Some("user_message") => "user",
-                    Some("agent_message") => "assistant",
-                    _ => return Err("Invalid Codex event target".into()),
-                };
-                let old = payload.get("message").and_then(Value::as_str)
-                    .ok_or("Missing Codex message text")?.to_owned();
-                payload["message"] = Value::String(new_content.to_string());
-                return Ok((old, role.to_owned(), ordinal));
-            }
-
-            if payload.get("type").and_then(Value::as_str) != Some("message") {
-                return Err("Edit target does not point to a Codex message".to_string());
-            }
-            let role = codex_message_role(payload).ok_or("Invalid Codex role")?.to_owned();
-            let part = codex_message_text_parts(payload).into_iter()
-                .find(|part| part.content_index == content_index && part.field_name == field_name)
-                .ok_or("Invalid Codex text target")?;
-            let old_content = part.text;
-            if field_name == "content" {
-                payload["content"] = Value::String(new_content.to_owned());
-            } else {
-                payload["content"][content_index]["text"] = Value::String(new_content.to_owned());
-            }
-            Ok((old_content, role, ordinal))
-        })?;
-
-        if expected.is_some_and(|value| value != old_content) {
-            return Err(crate::session_service::STALE_MESSAGE_ERROR.into());
-        }
-
-        let mirrors = sync_mirrored_messages(
-            &mut editor,
-            &parsed_lines,
-            line_index,
-            &role,
-            &old_content,
-            new_content,
-        )?;
-
-        let ordinals: Vec<_> = ordinal.into_iter()
-            .chain(mirrors.iter().filter_map(|(_, value)| *value))
-            .collect();
-        let first_user = role == "user" && !parsed_lines[..line_index].iter().any(|&index| {
-            if mirrors.iter().any(|(raw, _)| *raw == index) { return false; }
-            let Some(line) = editor.line(index) else { return false };
-            if !line.contains("user") { return false; }
-            let Ok(row) = serde_json::from_str::<Value>(line) else { return false };
-            let payload = &row["payload"];
-            match payload["type"].as_str() {
-                Some("message") if codex_message_role(payload) == Some("user") =>
-                    codex_message_text_parts(payload).iter().any(|part|
-                        should_include_response_message("user", &part.text)),
-                Some("user_message") => payload["message"].as_str()
-                    .is_some_and(|text| should_include_response_message("user", text)),
-                _ => false,
-            }
-        });
-        let thread_id = parsed_lines
-            .first()
-            .and_then(|first| editor.line(*first))
-            .and_then(|line| serde_json::from_str::<Value>(line).ok())
-            .and_then(|meta| {
-                meta.pointer("/payload/id")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-            });
-        let changes = editor.changes();
-        let history_edit = thread_id.as_deref().map(|thread_id| CodexHistoryEdit {
-            thread_id,
-            ordinals: &ordinals,
-            first_user,
-            role: &role,
-            old_content: &old_content,
-            new_content,
-            changes: &changes,
-        });
+        let raw_len = editor.original_len();
+        let edit = prepare(&mut editor, &parts, new_content, expected)?;
 
         if let Some(lab) = self.lab.as_ref().filter(|lab| lab.mock_info.is_some()) {
             let root = lab.home.parent().ok_or("Missing mock source directory")?;
             crate::lab::check_profile(root)?;
             editor.commit_with_root(Some(&root.join("session-backups")))?;
-            return Ok(old_content);
+            return Ok(edit.old_content);
         }
 
-        #[cfg(feature = "personal")]
+        #[cfg(any(feature = "personal", feature = "ssh-lab"))]
         if !self.can_edit() { return Err("LOCAL_ACCESS_DENIED".into()); }
-        match (self.sessions_root.parent(), history_edit) {
-            (Some(codex_home), Some(history_edit)) => {
-                commit_with_codex_history(codex_home, &history_edit, || editor.commit())?;
+        let commit = || {
+            #[cfg(feature = "ssh-lab")]
+            if let Some(root) = &self.dev_backup {
+                crate::lab::check_profile(root)?;
+                if !self.can_edit() { return Err("LOCAL_ACCESS_DENIED".into()); }
+                return editor.commit_with_root(Some(root));
             }
-            _ => editor.commit()?,
+            editor.commit()
+        };
+        match (self.sessions_root.parent(), edit.thread_id.as_deref()) {
+            (Some(home), Some(thread)) => {
+                commit_with_codex_history(home, path, thread, &edit, new_content, raw_len, commit)?;
+            }
+            _ => commit()?,
         }
 
-        Ok(old_content)
+        Ok(edit.old_content)
     }
 
     fn matches_query(&self, session_key: &str, query: &str) -> bool {
         !self.content_search(session_key, query).is_empty()
+    }
+
+    fn indexable_session(&self, key: &str) -> bool {
+        self.resolve(key).is_ok_and(|path| !is_packed(&path))
+    }
+
+    fn is_empty_session(&self, key: &str) -> bool {
+        let Ok(path) = self.resolve(key) else { return false };
+        if is_packed(&path) || self.lab.as_ref().is_some_and(|lab| lab.mock_info.is_some()) {
+            return false;
+        }
+        // Only positively identified metadata-only recordings are empty.
+        super::probe_empty_transcript(&path, || {
+            let Ok(text) = fs::read_to_string(&path) else { return false };
+            let mut metadata = false;
+            for line in text.lines().filter(|line| !line.trim().is_empty()) {
+                let Ok(row) = serde_json::from_str::<Value>(line) else { return false };
+                match row["type"].as_str() {
+                    Some("session_meta") if row["payload"]["id"].is_string() => metadata = true,
+                    Some("turn_context") if row["payload"].is_object() => {}
+                    _ => return false,
+                }
+            }
+            metadata
+        })
     }
 
     fn warm_content_index(
@@ -747,342 +738,153 @@ impl PlatformAdapter for CodexPlatform {
     }
 }
 
-/// How far from an edited message its mirrored copies are looked for.
-const CODEX_MIRROR_WINDOW: usize = 3;
-
-/// Codex writes the same message more than once: the model-facing
-/// `response_item` plus an event the UI replays (`user_message` /
-/// `agent_message` in older rollouts, `item_completed` in newer ones). Keep
-/// those copies in step with the edit.
-fn sync_mirrored_messages(
-    editor: &mut JsonlEditor,
-    parsed_lines: &[usize],
-    changed_line_index: usize,
-    role: &str,
-    old_content: &str,
-    new_content: &str,
-) -> Result<Vec<(usize, Option<i64>)>, String> {
-    // A nearby response with identical text may be another turn. Only pair a
-    // response with its event(s), never two independent responses or events.
-    let mut mirrors = Vec::new();
-    let mut matched = std::collections::HashSet::new();
-    let target = editor.line(parsed_lines[changed_line_index]).ok_or("Missing target")?;
-    let target: Value = serde_json::from_str(target).map_err(|err| err.to_string())?;
-    let primary = target["payload"]["type"] == "message";
-    let turn = target.pointer("/payload/turn_id").and_then(Value::as_str);
-    let forward = changed_line_index + 1..parsed_lines.len();
-    let backward = (0..changed_line_index).rev();
-    for indices in [forward.take(CODEX_MIRROR_WINDOW).collect::<Vec<_>>(),
-                    backward.take(CODEX_MIRROR_WINDOW).collect()] {
-        for index in indices {
-            let raw = parsed_lines[index];
-            let earlier_response = primary && index < changed_line_index && index > 0 &&
-                editor.line(parsed_lines[index - 1])
-                    .and_then(|line| serde_json::from_str::<Value>(line).ok())
-                    .is_some_and(|row| {
-                        let payload = &row["payload"];
-                        payload["type"] == "message" && codex_message_role(payload) == Some(role)
-                            && codex_message_text_parts(payload).iter().any(|part| part.text == old_content)
-                    });
-            let stop = editor.edit_line(raw, |row| {
-                let payload = &row["payload"];
-                let kind = payload["type"].as_str().unwrap_or("").to_owned();
-                if matches!(kind.as_str(), "task_started" | "task_complete" | "turn_context" | "turn_aborted")
-                    || turn.zip(payload["turn_id"].as_str()).is_some_and(|(a,b)| a != b)
-                {
-                    return Ok(true);
-                }
-                let response = kind == "message";
-                let event = matches!(kind.as_str(), "user_message" | "agent_message");
-                if !response && !event && kind != "item_completed" {
-                    return Ok(false);
-                }
-                if (response || event) && primary == response {
-                    return Ok(true);
-                }
-                // In a response/event/response sequence the middle event already
-                // belongs to the earlier response. Never steal its only mirror.
-                if earlier_response {
-                    return Ok(true);
-                }
-                if matched.contains(&kind) {
-                    return Ok(true);
-                }
-                let before = row.clone();
-                sync_mirrored_row(row, role, old_content, new_content);
-                if *row != before {
-                    matched.insert(kind);
-                    mirrors.push((raw, row["ordinal"].as_i64()));
-                    Ok(false)
-                } else {
-                    Ok(response || event)
-                }
-            })?;
-            if stop { break; }
-        }
+fn matching_text<'a>(content: &'a mut Value, old: &str) -> Option<&'a mut Value> {
+    if content.as_str() == Some(old) {
+        return Some(content);
     }
-
-    if role != "assistant" {
-        return Ok(mirrors);
-    }
-    // The turn summary repeats the final answer.
-    for &raw_index in parsed_lines.iter().skip(changed_line_index + 1) {
-        let is_summary = editor
-            .line(raw_index)
-            .is_some_and(|line| ["task_complete", "task_started", "turn_context", "turn_aborted", "message"]
-                .iter().any(|kind| line.contains(kind)));
-        if !is_summary {
-            continue;
-        }
-        let reached_summary = editor.try_edit_line(raw_index, |row| {
-            let Some(payload) = row.get_mut("payload") else {
-                return Ok(None);
-            };
-            if matches!(payload["type"].as_str(), Some("task_started" | "turn_context" | "turn_aborted" | "message"))
-                || turn.zip(payload["turn_id"].as_str()).is_some_and(|(a,b)| a != b)
-            {
-                return Ok(Some(()));
-            }
-            if payload.get("type").and_then(Value::as_str) != Some("task_complete") {
-                return Ok(None);
-            }
-            if payload.get("last_agent_message").and_then(Value::as_str) == Some(old_content) {
-                payload["last_agent_message"] = Value::String(new_content.to_string());
-            }
-            Ok(Some(()))
-        })?;
-        if reached_summary.is_some() {
-            break;
-        }
-    }
-    Ok(mirrors)
-}
-
-fn sync_mirrored_row(row: &mut Value, role: &str, old_content: &str, new_content: &str) {
-    let Some(payload) = row.get_mut("payload") else {
-        return;
-    };
-    match payload.get("type").and_then(Value::as_str) {
-        Some("user_message") if role == "user" => {
-            if payload.get("message").and_then(Value::as_str) == Some(old_content) {
-                payload["message"] = Value::String(new_content.to_string());
-            }
-        }
-        Some("agent_message") if role == "assistant" => {
-            if payload.get("message").and_then(Value::as_str) == Some(old_content) {
-                payload["message"] = Value::String(new_content.to_string());
-            }
-        }
-        Some("message") => {
-            if payload.get("role").and_then(Value::as_str) != Some(role) {
-                return;
-            }
-            if let Some(content) = payload.get_mut("content") {
-                update_mirrored_response_content(content, old_content, new_content);
-            }
-        }
-        Some("item_completed") => {
-            let Some(item) = payload.get_mut("item") else {
-                return;
-            };
-            let item_role = match item.get("type").and_then(Value::as_str) {
-                Some("UserMessage") => "user",
-                Some("AgentMessage") => "assistant",
-                _ => return,
-            };
-            if item_role != role {
-                return;
-            }
-            if let Some(content) = item.get_mut("content") {
-                update_mirrored_response_content(content, old_content, new_content);
-            }
-        }
-        _ => {}
-    }
+    // Mirrored arrays can have a different shape. Never guess between equal parts.
+    let mut matches = content
+        .as_array_mut()?
+        .iter_mut()
+        .filter_map(|part| part.get_mut("text"))
+        .filter(|text| text.as_str() == Some(old));
+    let text = matches.next()?;
+    matches.next().is_none().then_some(text)
 }
 
 // ─── Codex history index ───
 
 /// What changed in a rollout, for the stores Codex derives from it.
-struct CodexHistoryEdit<'a> {
-    thread_id: &'a str,
-    ordinals: &'a [i64],
+struct Prepared {
+    thread_id: Option<String>,
+    scope: mirrors::Scope,
     first_user: bool,
-    role: &'a str,
-    old_content: &'a str,
-    new_content: &'a str,
-    changes: &'a [LineChange],
+    role: String,
+    old_content: String,
+    changes: Vec<LineChange>,
 }
 
-/// Newest `<prefix>_<n>.sqlite` in the Codex home, e.g. `state_5.sqlite`.
-fn newest_codex_database(codex_home: &Path, prefix: &str) -> Option<PathBuf> {
-    fs::read_dir(codex_home)
-        .ok()?
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let version: u32 = name
-                .strip_prefix(prefix)?
-                .strip_prefix('_')?
-                .strip_suffix(".sqlite")?
-                .parse()
-                .ok()?;
-            #[cfg(feature = "personal")]
-            if !crate::personal::regular(&entry.path()) { return None; }
-            Some((version, entry.path()))
-        })
-        .max_by_key(|(version, _)| *version)
-        .map(|(_, path)| path)
+fn prepare(
+    editor: &mut JsonlEditor, parts: &[&str], new_content: &str, expected: Option<&str>,
+) -> Result<Prepared, String> {
+    let line_index: usize = parts[1].parse().map_err(|_| "Invalid Codex line")?;
+    let parsed_lines = editor.parsed_line_indices().to_vec();
+    let Some(&raw_index) = parsed_lines.get(line_index) else {
+        return Err("Line index out of range".to_string());
+    };
+    let direct_event = parts.len() == 2;
+    let content_index: usize = if direct_event {
+        0
+    } else {
+        parts[2]
+            .parse()
+            .map_err(|error| format!("Invalid content index: {error}"))?
+    };
+    let field_name = if direct_event { "" } else { parts[3] };
+
+    let first_user = summary::is_first(editor, &parsed_lines, line_index, content_index);
+    let (old_content, role, ordinal) = editor.edit_line(raw_index, |row| {
+        let ordinal = row.get("ordinal").and_then(Value::as_i64);
+        let Some(payload) = row.get_mut("payload") else {
+            return Err("Missing payload".to_string());
+        };
+
+        if direct_event {
+            let role = match payload.get("type").and_then(Value::as_str) {
+                Some("user_message") => "user",
+                Some("agent_message") => "assistant",
+                _ => return Err("Invalid Codex event target".into()),
+            };
+            let old = payload.get("message").and_then(Value::as_str)
+                .ok_or("Missing Codex message text")?.to_owned();
+            payload["message"] = Value::String(new_content.to_string());
+            return Ok((old, role.to_owned(), ordinal));
+        }
+
+        if payload.get("type").and_then(Value::as_str) != Some("message") {
+            return Err("Edit target does not point to a Codex message".to_string());
+        }
+        let role = codex_message_role(payload).ok_or("Invalid Codex role")?.to_owned();
+        let part = codex_message_text_parts(payload).into_iter()
+            .find(|part| part.content_index == content_index && part.field_name == field_name)
+            .ok_or("Invalid Codex text target")?;
+        let old_content = part.text;
+        if field_name == "content" {
+            payload["content"] = Value::String(new_content.to_owned());
+        } else {
+            payload["content"][content_index]["text"] = Value::String(new_content.to_owned());
+        }
+        Ok((old_content, role, ordinal))
+    })?;
+
+    if expected.is_some_and(|value| value != old_content) {
+        return Err(crate::session_service::STALE_MESSAGE_ERROR.into());
+    }
+
+    let thread_id = parsed_lines
+        .first()
+        .and_then(|first| editor.line(*first))
+        .and_then(|line| serde_json::from_str::<Value>(line).ok())
+        .and_then(|meta| {
+            meta.pointer("/payload/id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        });
+    if !should_include_response_message(&role, new_content) {
+        return Err("不能将消息改成隐藏的系统上下文。".into());
+    }
+    let mut scope = mirrors::sync(editor, &parsed_lines, line_index, thread_id.as_deref(), &role, &old_content, new_content)?;
+    scope.locate(editor)?;
+    if scope.ordinals.is_empty() && old_content.is_empty() {
+        scope.ordinals.extend(ordinal);
+    }
+    let changes = editor.changes();
+    Ok(Prepared { thread_id, scope, first_user, role, old_content, changes })
 }
 
-fn open_codex_database(path: &Path) -> Option<Connection> {
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    conn.busy_timeout(Duration::from_secs(2)).ok()?;
-    Some(conn)
-}
-
-/// Write the rollout through `commit`, keeping Codex's derived stores in step.
-///
-/// The Codex app does not render a thread from the rollout file. It reads a
-/// projection (`thread_history_*.sqlite`) that stores a copy of each message
-/// and byte offsets into the rollout, so an edit that only touches the
-/// rollout reaches the model but never the app. The projection belongs to
-/// Codex and its schema moves between versions, so syncing it is best
-/// effort: a projection that cannot be updated never blocks the edit.
+/// Both local formats use the same ownership checks and byte coordinates.
+/// Stage SQLite changes before publishing the file so conflicts stop the edit.
 fn commit_with_codex_history(
-    codex_home: &Path,
-    edit: &CodexHistoryEdit<'_>,
+    home: &Path,
+    path: &Path,
+    thread: &str,
+    edit: &Prepared,
+    text: &str,
+    raw_len: usize,
     commit: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut history = newest_codex_database(codex_home, "thread_history")
-        .and_then(|path| open_codex_database(&path));
-    let staged = history.as_mut().and_then(|conn| {
-        let tx = conn.transaction().ok()?;
-        stage_codex_history(&tx, edit).ok()?;
-        Some(tx)
-    });
-
-    // An uncommitted transaction rolls back when dropped, so a failed rollout
-    // write leaves the projection untouched.
-    commit()?;
-
-    if let Some(tx) = staged {
-        if let Err(error) = tx.commit() {
-            eprintln!("codex history index not updated: {error}");
-        }
+    use packed_projection as projection;
+    let mut conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+    conn.busy_timeout(Duration::from_secs(2))
+        .map_err(|e| e.to_string())?;
+    conn.execute_batch("PRAGMA trusted_schema=OFF")
+        .map_err(|e| e.to_string())?;
+    let files = packed_write::attach(&conn, home)?;
+    if files.is_empty() {
+        return commit();
     }
-    sync_codex_thread_summary(codex_home, edit);
-    Ok(())
-}
-
-fn stage_codex_history(
-    tx: &rusqlite::Transaction<'_>,
-    edit: &CodexHistoryEdit<'_>,
-) -> rusqlite::Result<()> {
-    let item_type = match edit.role {
-        "user" => Some("userMessage"),
-        "assistant" => Some("agentMessage"),
-        _ => None,
-    };
-    if let Some(item_type) = item_type {
-        for ordinal in edit.ordinals {
-            let rows: Vec<(String, String, String)> = tx
-                .prepare(
-                    "SELECT turn_id, item_id, item_json FROM thread_items
-                     WHERE thread_id = ?1 AND item_type = ?2 AND rollout_ordinal = ?3",
-                )?
-                .query_map(
-                    params![edit.thread_id, item_type, ordinal],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )?
-                .collect::<rusqlite::Result<_>>()?;
-
-            for (turn_id, item_id, item_json) in rows {
-                let Ok(old_item) = serde_json::from_str::<Value>(&item_json) else {
-                    continue;
-                };
-                let mut new_item = old_item.clone();
-                if new_item.get("text").and_then(Value::as_str) == Some(edit.old_content) {
-                    new_item["text"] = Value::String(edit.new_content.to_string());
-                }
-                if let Some(content) = new_item.get_mut("content") {
-                    update_mirrored_response_content(content, edit.old_content, edit.new_content);
-                }
-                if new_item == old_item {
-                    continue;
-                }
-                let updated = splice_changed_strings(&item_json, &old_item, &new_item)
-                    .unwrap_or_else(|| new_item.to_string());
-                tx.execute(
-                    "UPDATE thread_items SET item_json = ?1
-                     WHERE thread_id = ?2 AND turn_id = ?3 AND item_id = ?4",
-                    params![updated, edit.thread_id, turn_id, item_id],
-                )?;
-            }
-        }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let mut changes = Vec::new();
+    if files.iter().any(|n| n.starts_with("state_")) {
+        changes = projection::state(&tx, thread, path, edit, text)?;
+        changes.retain(|c| {
+            !matches!(c, projection::Change::Summary {field,..} if field=="title")
+                || summary::can_sync_title(home, thread)
+        });
     }
-
-    // Offsets are in pre-edit coordinates; shifting from the end of the file
-    // backwards keeps every comparison valid.
-    let mut changes = edit.changes.to_vec();
-    changes.sort_by(|left, right| right.old_end.cmp(&left.old_end));
+    if files.iter().any(|n| n.starts_with("thread_history_")) {
+        changes.extend(projection::history(&tx, thread, edit, text)?);
+        changes.extend(projection::offsets(&tx, thread, edit, raw_len)?);
+    }
     for change in changes {
-        let old_end = change.old_end as i64;
-        for (table, column) in [
-            ("thread_turns", "rollout_byte_offset"),
-            ("thread_turns", "rollout_end_byte_offset"),
-            ("thread_history_projection_state", "next_rollout_byte_offset"),
-        ] {
-            tx.execute(
-                &format!(
-                    "UPDATE {table} SET {column} = {column} + ?1
-                     WHERE thread_id = ?2 AND {column} >= ?3"
-                ),
-                params![change.delta, edit.thread_id, old_end],
-            )?;
-        }
+        change.apply(&tx, thread)?;
     }
-    Ok(())
-}
-
-/// The thread list shows text copied from the first user message.
-fn sync_codex_thread_summary(codex_home: &Path, edit: &CodexHistoryEdit<'_>) {
-    if !edit.first_user || edit.old_content.is_empty() || edit.new_content.is_empty() {
-        return;
-    }
-    let Some(conn) =
-        newest_codex_database(codex_home, "state").and_then(|path| open_codex_database(&path))
-    else {
-        return;
-    };
-    for column in ["title", "first_user_message", "preview"] {
-        let _ = conn.execute(
-            &format!("UPDATE threads SET {column} = ?1 WHERE id = ?2 AND {column} = ?3"),
-            params![edit.new_content, edit.thread_id, edit.old_content],
-        );
-    }
-}
-
-fn update_mirrored_response_content(content: &mut Value, old_content: &str, new_content: &str) {
-    if content.as_str() == Some(old_content) {
-        *content = Value::String(new_content.to_string());
-        return;
-    }
-
-    let Some(items) = content.as_array_mut() else {
-        return;
-    };
-
-    for item in items {
-        if item.get("text").and_then(Value::as_str) == Some(old_content) {
-            item["text"] = Value::String(new_content.to_string());
-            return;
-        }
-    }
+    commit()?;
+    tx.commit().map_err(|e| {
+        format!("会话已写入，历史库提交结果不确定。请保留备份并刷新核对，勿直接重试。{e}")
+    })
 }
 
 pub(crate) fn encode_path_key(path: &Path) -> String {
@@ -1105,7 +907,7 @@ fn modified_nanos(path: &Path) -> u128 {
 }
 
 fn collect_jsonl_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
-    #[cfg(feature = "personal")]
+    #[cfg(any(feature = "personal", feature = "ssh-lab"))]
     if !crate::lab::plain_metadata(dir).is_ok_and(|meta| meta.is_dir()) { return; }
     if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) { return; }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -1119,7 +921,7 @@ fn collect_jsonl_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
             collect_jsonl_recursive(&path, out);
         } else if kind.is_file() && (path.extension().is_some_and(|ext| ext == "jsonl")
             || (is_packed(&path) && !path.with_extension("").exists())) {
-            #[cfg(feature = "personal")]
+            #[cfg(any(feature = "personal", feature = "ssh-lab"))]
             if !crate::personal::regular(&path) { continue; }
             out.push(path);
         }
@@ -1139,6 +941,7 @@ impl CodexPlatform {
 
         let mut item = parser::list_item(summary, session_key, alias, modified_nanos(path).to_string(), self.writable(path));
         if is_packed(path) {
+            item.editable = self.can_cut_packed(path);
             item.source_label = "Zstd".into();
         } else if self.is_archived(path) {
             item.source_label = "Codex archive".into();
@@ -1272,6 +1075,53 @@ mod tests {
         fs::remove_dir_all(root).ok();
 
         assert_eq!(metadata.parent_session_id.as_deref(), Some("parent"));
+    }
+
+    #[test]
+    fn blocks_preserve_codex_phases_parts_and_turn_boundaries() {
+        let lines = vec![
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"a"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"checking"}]}}),
+            json!({"type":"response_item","payload":{"type":"function_call","call_id":"x","name":"shell","arguments":"{}"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"one"},{"type":"output_text","text":"two"}]}}),
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"a"}}),
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"b"}}),
+            json!({"type":"response_item","payload":{"type":"function_call","call_id":"y","name":"shell","arguments":"{}"}}),
+            json!({"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"b"}}),
+            json!({"type":"event_msg","payload":{"type":"agent_message","message":"later","phase":"commentary"}}),
+        ];
+        let blocks = parser::blocks(&lines, "key");
+        assert_eq!(blocks.len(), 5);
+        assert_eq!(blocks[0].source_meta["phase"], "commentary");
+        assert_eq!(blocks[0].source_meta["startsTurn"], true);
+        assert_eq!(blocks[1].source_meta["phase"], "final_answer");
+        assert_eq!(blocks[1].tool_calls.len(), 1);
+        assert_eq!(blocks[2].source_meta["continuesMessage"], true);
+        assert_eq!(blocks[2].source_meta["endsTurn"], true);
+        assert_eq!(blocks[2].edit_target, "key::3::1::text");
+        assert!(blocks[2].tool_calls.is_empty());
+        assert!(!blocks[3].editable && blocks[3].edit_target.is_empty());
+        assert_eq!(blocks[3].tool_calls.len(), 1);
+        assert_eq!(blocks[4].source_meta["startsTurn"], true);
+        assert_eq!(blocks[4].source_meta["phase"], "commentary");
+    }
+
+    #[test]
+    fn blocks_keep_legacy_tool_only_turn_between_its_users() {
+        let lines = vec![
+            json!({"payload":{"type":"agent_message","message":"earlier"}}),
+            json!({"payload":{"type":"user_message","message":"run"}}),
+            json!({"payload":{"type":"function_call","call_id":"x","name":"shell","arguments":"{}"}}),
+            json!({"payload":{"type":"message","role":"user","content":"next"}}),
+            json!({"payload":{"type":"agent_message","message":"later"}}),
+        ];
+        let blocks = parser::blocks(&lines, "key");
+        assert_eq!(blocks.len(), 5);
+        assert!(blocks[0].tool_calls.is_empty());
+        assert_eq!(blocks[2].source_meta["toolsOnly"], true);
+        assert_eq!(blocks[2].tool_calls.len(), 1);
+        assert_eq!(blocks[3].content, "next");
+        assert!(blocks[4].tool_calls.is_empty());
     }
 
     #[test]

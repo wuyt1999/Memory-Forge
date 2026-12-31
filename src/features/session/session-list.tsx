@@ -51,13 +51,13 @@ import {
 import type { MessageKey } from "@/features/desktop/i18n";
 import { folderKey, projectGroupsFor } from "./project-groups";
 import { useDesktop } from "@/features/desktop/provider";
-import { nativeCodexArchive, readOnlyCodex } from "@/features/desktop/write-safety";
+import { nativeCodexArchive, packedCodex, readOnlyCodex } from "@/features/desktop/write-safety";
 import type { RawJsonlImportPreview, Session } from "@/features/desktop/types";
 import {
   readCachedDetail,
   writeCachedDetail,
 } from "@/features/session/detail-cache";
-import { detailKey } from "@/features/sources/model";
+import { detailKey, localProbeSource } from "@/features/sources/model";
 import { useTerminal } from "@/features/terminal/terminal-context";
 import { cn } from "@/lib/utils";
 
@@ -383,11 +383,13 @@ function batchKeysByPlatform(selectedKeys: Set<string>, flag: "archived" | "favo
 
 export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
   const navigate = useNavigate();
-  const { api, source, t, state, dispatch, snapshot } = useDesktop();
+  const { api, source, t, state, dispatch, snapshot, setHideEmptySessions } = useDesktop();
   const [unavailable, setUnavailable] = useState(false);
   const [sshDetail, setSshDetail] = useState<"idle" | "loading" | "failed">("idle");
   const [retry, setRetry] = useState(0);
   const handledLocateNonce = useRef(0);
+  const guardedLocal = localProbeSource(source.id, snapshot);
+  const hideEmptySessions = source.kind === "local" && (snapshot?.settings.hideEmptySessions ?? true);
   const { startTerminal } = useTerminal();
   const currentPlatform = state.currentPlatform;
   const sessions = state.sessions;
@@ -412,6 +414,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
     indexed: 0,
     total: 0,
   });
+  const [hiddenEmpty, setHiddenEmpty] = useState(0);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
   const [lastClickedIndex, setLastClickedIndex] = useState<number | null>(null);
@@ -548,7 +551,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
           offset,
           showArchived
         );
-        return { ...page, cursors: {} as Record<string, PlatformCursor> };
+        return { ...page, hiddenEmpty: hideEmptySessions ? page.hiddenEmpty : 0, cursors: {} as Record<string, PlatformCursor> };
       }
 
       const perPlatformLimit = allModePageSize(platformsToQueryInAll.length);
@@ -564,11 +567,13 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
       let anyRunning = false;
       let indexedSum = 0;
       let totalIdxSum = 0;
+      let hiddenEmptySum = 0;
 
       results.forEach((r, idx) => {
         if (r.status !== "fulfilled") return;
         merged.push(...r.value.items);
         total += r.value.total;
+        hiddenEmptySum += r.value.hiddenEmpty ?? 0;
         cursors[platformsToQueryInAll[idx]] = {
           loaded: r.value.items.length,
           total: r.value.total,
@@ -582,6 +587,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
         items: sortByUpdatedDesc(merged),
         cursors,
         total,
+        hiddenEmpty: hideEmptySessions ? hiddenEmptySum : 0,
         searchIndex: {
           supported: totalIdxSum > 0,
           running: anyRunning,
@@ -590,7 +596,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
         },
       };
     },
-    [api, currentPlatform, platformsToQueryInAll, searchQuery, showArchived, source.kind]
+    [api, currentPlatform, platformsToQueryInAll, searchQuery, showArchived, source.kind, hideEmptySessions]
   );
 
   // Load session list
@@ -607,6 +613,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
         dispatch({ type: "setSessions", payload: page.items });
         setTotalCount(page.total);
         setAllCursors(page.cursors);
+        setHiddenEmpty(page.hiddenEmpty ?? 0);
         if (page.searchIndex) setSearchIndex(page.searchIndex);
 
         if (source.kind === "local" && page.items.length > 0 && !selectedSessionKey) {
@@ -625,6 +632,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
         dispatch({ type: "setSessions", payload: [] });
         setTotalCount(0);
         setAllCursors({});
+        setHiddenEmpty(0);
       })
       .finally(() => {
         if (!(cancelled || requestId !== requestIdRef.current)) {
@@ -661,6 +669,13 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
     return () => clearTimeout(timer);
   }, [dispatch, fetchSessionFeed, searchIndex.running, searchQuery]);
 
+  // A logical Codex key can now point to a different storage format.
+  // Only reuse a plain detail when the current listing still identifies it.
+  const plainCodex = state.sessions.some((item) =>
+    item.platform === "codex" && item.sessionKey === selectedSessionKey &&
+    item.sourceLabel !== "Zstd" && !readOnlyCodex(item.platform, item.sessionKey)
+  );
+
   // Load session detail whenever selected session changes
   useEffect(() => {
     if (source.kind === "ssh") {
@@ -675,7 +690,8 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
       selectedSessionPlatform ||
       (currentPlatform === "all" ? "claude" : currentPlatform);
     const cacheKey = detailKey(source.id, targetPlatform, selectedSessionKey);
-    const cached = source.kind === "local" && !readOnlyCodex(targetPlatform, selectedSessionKey)
+    // A changed grant must never render a stale editable copy, even briefly.
+    const cached = !guardedLocal && source.kind === "local" && (targetPlatform !== "codex" || plainCodex)
       ? readCachedDetail(cacheKey) : null;
     if (cached) {
       dispatch({ type: "setSessionDetail", payload: cached.detail });
@@ -719,15 +735,15 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [api, currentPlatform, dispatch, retry, selectedSessionKey, selectedSessionPlatform, source.id, source.kind, t]);
+  }, [api, currentPlatform, dispatch, guardedLocal, plainCodex, retry, selectedSessionKey, selectedSessionPlatform, source.id, source.kind, t]);
 
   useEffect(() => {
     const detail = state.sessionDetail;
-    if (source.kind !== "local" || !detail || detail.sessionKey !== selectedSessionKey ||
+    if (guardedLocal || source.kind !== "local" || !detail || detail.sessionKey !== selectedSessionKey ||
         detail.platform !== selectedSessionPlatform) {
       return;
     }
-    if (readOnlyCodex(detail.platform, detail.sessionKey)) {
+    if (packedCodex(detail) || readOnlyCodex(detail.platform, detail.sessionKey, detail)) {
       return;
     }
     writeCachedDetail(
@@ -735,7 +751,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
       detail,
       state.editLog
     );
-  }, [selectedSessionKey, selectedSessionPlatform, source.id, source.kind, state.editLog, state.sessionDetail]);
+  }, [guardedLocal, selectedSessionKey, selectedSessionPlatform, source.id, source.kind, state.editLog, state.sessionDetail]);
 
   // Handle "Locate Active Session in Sidebar" (Rin F-182)
   useEffect(() => {
@@ -1485,6 +1501,19 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
             indexed: searchIndex.indexed,
             total: searchIndex.total,
           })}
+        </div>
+      )}
+
+      {hiddenEmpty > 0 && (
+        <div className="hud-mono flex items-center justify-between gap-2 border-[var(--line-subtle)] border-b px-2.5 py-1 text-[10px] text-[var(--text-low)]">
+          <span>{t("session.hiddenEmpty", { count: hiddenEmpty })}</span>
+          <button
+            className="underline underline-offset-2 hover:text-[var(--text-hi)]"
+            onClick={() => setHideEmptySessions(false)}
+            type="button"
+          >
+            {t("session.showEmpty")}
+          </button>
         </div>
       )}
 
@@ -2311,7 +2340,7 @@ function RinSessionRow({
         ) : (
           <PlatformMark platform={session.platform} size={13} />
         )}
-        {readOnlyCodex(session.platform, session.sessionKey) && (
+        {(session.sourceLabel === "Zstd" || readOnlyCodex(session.platform, session.sessionKey)) && (
           <span className="hud-mono shrink-0 text-[10px] text-[var(--cyan-fg)]">
             {session.sourceLabel === "Zstd" ? "Zstd" : <Archive className="size-3" />}
           </span>

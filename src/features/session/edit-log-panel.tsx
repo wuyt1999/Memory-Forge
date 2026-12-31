@@ -15,9 +15,68 @@ import { ConfirmDialog, useConfirmDialog } from "@/components/ui/confirm-dialog"
 import type { MessageKey } from "@/features/desktop/i18n";
 import { useDesktop } from "@/features/desktop/provider";
 import { useCodexWrite } from "./codex-write-report";
-import { hasBackupWrite, readOnlyCodex } from "@/features/desktop/write-safety";
-import type { EditLogEntry } from "@/features/desktop/types";
+import { hasBackupWrite, messagePosition, packedCodex, readOnlyCodex } from "@/features/desktop/write-safety";
+import type { EditLogEntry, SessionDetail } from "@/features/desktop/types";
 import { cn } from "@/lib/utils";
+
+// A Codex batch has one versioned receipt. Undo must address all
+// positions together even if no non-empty message remains in the session.
+const turnPattern = /::turns:[0-9a-f]{64}$/;
+const batchPattern = /::(?:zst|jsonl):[0-9a-f]{64}::batch$/;
+
+function codexBatch(entry: EditLogEntry) {
+  if (!batchPattern.test(entry.editTarget)) {
+    return;
+  }
+  const plain = entry.editTarget.endsWith("::batch") && entry.editTarget.includes("::jsonl:");
+  const prefix = plain
+    ? entry.editTarget.replace(batchPattern, "::")
+    : entry.editTarget.slice(0, -"batch".length);
+  try {
+    const rows: unknown = JSON.parse(entry.oldContent || entry.newContent);
+    if (!(Array.isArray(rows) && rows.length) || rows.length > 64) {
+      return;
+    }
+    const targets: { id: string; text: string }[] = [];
+    const lines: string[] = [];
+    for (const row of rows) {
+      if (!Array.isArray(row) || row.length !== 2 ||
+        typeof row[0] !== "string" || typeof row[1] !== "string") {
+        return;
+      }
+      targets.push({ id: prefix + row[0], text: entry.oldContent ? row[1] : "" });
+      lines.push(row[1]);
+    }
+    return { plain, targets, preview: lines.join("\n\n") };
+  } catch {
+    return;
+  }
+}
+
+function positionLabel(entry: EditLogEntry, turns: string) {
+  return turnPattern.test(entry.editTarget) ? turns : messagePosition(entry.editTarget);
+}
+
+function logPreview(
+  entry: EditLogEntry,
+  detail: SessionDetail | null,
+  readOnly: boolean,
+  writable: boolean
+) {
+  const batch = codexBatch(entry);
+  const oldText = batch && entry.oldContent ? batch.preview : entry.oldContent;
+  const newText = batch && entry.newContent ? batch.preview : entry.newContent;
+  if (turnPattern.test(entry.editTarget)) {
+    return { batch, oldText, newText, canRestore: writable && detail?.platform === "codex" };
+  }
+  const canRestore = batch
+    ? writable && detail?.platform === "codex" && Boolean(packedCodex(detail)) !== batch.plain &&
+      batch.targets.every((target) => detail?.blocks.some((b) =>
+        b.editTarget === target.id))
+    : !readOnly && (!packedCodex(detail) ||
+        detail?.blocks.some((b) => b.editTarget === entry.editTarget));
+  return { batch, oldText, newText, canRestore };
+}
 
 function DiffBlock({
   oldText,
@@ -93,7 +152,7 @@ export function EditLogPanel() {
     state.selectedSessionPlatform ||
     (state.currentPlatform !== "all" ? state.currentPlatform : "claude");
 
-  const readOnly = !api.source.canEdit || readOnlyCodex(activePlatform, selectedSessionKey);
+  const readOnly = !api.source.canEdit || readOnlyCodex(activePlatform, selectedSessionKey, state.sessionDetail);
   const guarantee = hasBackupWrite(snapshot, activePlatform)
     ? t("hud.safeWriteGuarantee")
     : t("hud.editLogOnlyGuarantee");
@@ -119,10 +178,11 @@ export function EditLogPanel() {
   };
 
   const handleRestore = async (entry: EditLogEntry) => {
+    const batch = codexBatch(entry);
     if (
       !(await confirm({
         title: t("session.restore"),
-        description: t("session.restoreConfirm"),
+        description: t(batch ? "range.undo" : "session.restoreConfirm"),
       }))
     ) {
       return;
@@ -130,7 +190,7 @@ export function EditLogPanel() {
     if (activePlatform === "codex") {
       return writeCodex({
         key: selectedSessionKey,
-        targets: [{ id: entry.editTarget, text: entry.oldContent }],
+        targets: turnPattern.test(entry.editTarget) ? [] : batch?.targets ?? [{ id: entry.editTarget, text: entry.oldContent }],
         run: () => api.restoreMessage(activePlatform, entry.id, selectedSessionKey),
       });
     }
@@ -277,6 +337,9 @@ export function EditLogPanel() {
           ) : (
             editLog.map((entry) => {
               const isExpanded = expandedId === entry.id;
+              const { batch, oldText, newText, canRestore } = logPreview(
+                entry, state.sessionDetail, readOnly, api.source.canEdit
+              );
               return (
                 <div
                   key={entry.id}
@@ -294,23 +357,23 @@ export function EditLogPanel() {
                       })}
                     </span>
                     <span className="max-w-[140px] truncate">
-                      {entry.editTarget}
+                      {batch ? t("range.batch", { count: batch.targets.length }) : positionLabel(entry, t("turns.title"))}
                     </span>
                   </div>
 
                   {isExpanded ? (
                     <DiffBlock
-                      newText={entry.newContent}
-                      oldText={entry.oldContent}
+                      newText={newText}
+                      oldText={oldText}
                       t={t}
                     />
                   ) : (
                     <div className="mt-2 space-y-1">
                       <p className="hud-mono line-clamp-1 rounded-[2px] bg-[var(--crimson-dim)] px-1.5 py-0.5 text-[10.5px] text-[var(--crimson-fg)]">
-                        - {entry.oldContent.slice(0, 90) || t("hud.previewEmpty")}
+                        - {oldText.slice(0, 90) || t("hud.previewEmpty")}
                       </p>
                       <p className="hud-mono line-clamp-1 rounded-[2px] bg-[var(--emerald-dim)] px-1.5 py-0.5 text-[10.5px] text-[var(--emerald-fg)]">
-                        + {entry.newContent.slice(0, 90) || t("hud.previewEmpty")}
+                        + {newText.slice(0, 90) || t("hud.previewEmpty")}
                       </p>
                     </div>
                   )}
@@ -335,7 +398,7 @@ export function EditLogPanel() {
                     </button>
                     <button
                       type="button"
-                      disabled={readOnly}
+                      disabled={!canRestore}
                       onClick={() => void handleRestore(entry)}
                       className="hud-btn h-6 flex-1 justify-center border-[var(--cyan-line)] bg-[var(--cyan-dim)] text-[10.5px] text-[var(--cyan-fg)]"
                     >

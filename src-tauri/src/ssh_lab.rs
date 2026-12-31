@@ -69,7 +69,8 @@ impl Endpoint {
     }
 }
 
-type Job = (Action, oneshot::Sender<Result<Reply>>);
+type Progress = Option<tauri::ipc::Channel<String>>;
+type Job = (Action, oneshot::Sender<Result<Reply>>, Progress);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -173,7 +174,12 @@ impl Backend {
         })
     }
 
+    #[cfg(test)]
     async fn request(&self, request: Request) -> Result<Response> {
+        self.request_with_progress(request, None).await
+    }
+
+    async fn request_with_progress(&self, request: Request, progress: Progress) -> Result<Response> {
         let Request {
             source_id,
             preview_revision,
@@ -194,6 +200,8 @@ impl Backend {
                 | Action::Restore { .. }
                 | Action::Probe { .. }
                 | Action::Inspect { .. }
+                | Action::TurnPlan { .. }
+                | Action::DeleteTurns { .. }
                 | Action::Project { .. }
                 | Action::RefreshTitles {}
         ) && !source_id.starts_with("ssh-live-")
@@ -259,6 +267,8 @@ impl Backend {
                 | Action::Restore { .. }
                 | Action::Probe { .. }
                 | Action::Inspect { .. }
+                | Action::TurnPlan { .. }
+                | Action::DeleteTurns { .. }
                 | Action::Project { .. }
                 | Action::Page { .. }
                 | Action::Window { .. }
@@ -347,7 +357,7 @@ impl Backend {
                 return Err("SSH_STALE_SNAPSHOT");
             }
             let (tx, rx) = oneshot::channel();
-            link.jobs.try_send((action, tx)).map_err(|_| "SSH_BUSY")?;
+            link.jobs.try_send((action, tx, progress)).map_err(|_| "SSH_BUSY")?;
             // Revoke old listings immediately. The new opaque ID is disclosed
             // only when this exact refresh succeeds.
             if refresh {
@@ -395,7 +405,10 @@ impl Backend {
 pub(crate) async fn ssh_lab_remote(
     backend: tauri::State<'_, Backend>,
     request: Request,
+    progress: Option<tauri::ipc::JavaScriptChannelId>,
+    webview: tauri::Webview,
 ) -> Result<Response> {
-    // Backend::request checks live-only actions, version digests, snapshot and current plan.
-    backend.request(request).await
+    let progress = progress.map(|id| id.channel_on(webview));
+    // Backend::request_with_progress checks live-only actions, version digests, snapshot and current plan.
+    backend.request_with_progress(request, progress).await
 }

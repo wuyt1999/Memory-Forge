@@ -42,6 +42,27 @@ function candidates(value: {
   return { host: value.host, users };
 }
 
+async function matchKeys(row: DirectProfile) {
+  const result = await invoke<Candidates & { user?: string }>("ssh_live_trust", {
+    id: row.id,
+    revision: row.revision,
+    control: { op: "discover" },
+  });
+  return candidates(result);
+}
+
+async function trustEpoch(row: DirectProfile, control: Record<string, unknown>) {
+  const { epoch } = await invoke<{ epoch: string | null }>("ssh_live_trust", {
+    id: row.id,
+    revision: row.revision,
+    control,
+  });
+  if (epoch !== null && (typeof epoch !== "string" || !epochPattern.test(epoch))) {
+    throw new Error("SSH_TRUST_INVALID");
+  }
+  return epoch;
+}
+
 function KeySelection({
   list,
   selected,
@@ -178,19 +199,51 @@ export function LiveProfile({
     setEpoch(undefined);
     manage("inspect");
   }
+  async function firstConnection() {
+    if (managed) {
+      show("connect");
+      return;
+    }
+    setBusy(true);
+    setEpoch(undefined);
+    setIssue(undefined);
+    try {
+      // Only an explicit Connect may bind an unambiguous known_hosts match.
+      // confirmLocal rechecks both keys and refuses to replace an existing pin.
+      const existing = await trustEpoch(row, { op: "inspect" });
+      if (existing === null) {
+        setEpoch(null);
+        const list = await matchKeys(row);
+        if (list.users.length !== 1) {
+          setChoices(list);
+          setIntent("connect");
+          return;
+        }
+        const saved = await trustEpoch(row, {
+          op: "confirmLocal",
+          host: list.host,
+          user: list.users[0],
+        });
+        if (!saved) {
+          throw new Error("SSH_TRUST_INVALID");
+        }
+      }
+      remote.registry.markTrust(row.id, row.revision, true);
+      await connect({ ...row, savedTrust: true });
+    } catch (error) {
+      setIssue(String(error) === "SSH_AUTH" ? "live.noAgent" : remoteError(error));
+      setIntent("connect");
+    } finally {
+      setBusy(false);
+    }
+  }
   async function discover() {
     setIssue(undefined);
     setBusy(true);
     setLocal(undefined);
     setChoices(undefined);
     try {
-      const list = candidates(
-        await invoke<Candidates & { user?: string }>("ssh_live_trust", {
-          id: row.id,
-          revision: row.revision,
-          control: { op: "discover" },
-        })
-      );
+      const list = await matchKeys(row);
       setChoices(list);
       if (list.users.length === 1) {
         setLocal({ host: list.host, user: list.users[0] });
@@ -240,18 +293,11 @@ export function LiveProfile({
           throw new Error("SSH_TRUST_INVALID");
         }
       }
-      const result = await invoke<{ epoch: string | null }>("ssh_live_trust", {
-        id: row.id,
-        revision: row.revision,
-        control,
-      });
-      if (result.epoch !== null && !epochPattern.test(result.epoch)) {
-        throw new Error("SSH_TRUST_INVALID");
-      }
+      const next = await trustEpoch(row, control);
       setLocal(undefined);
-      remote.registry.markTrust(row.id, row.revision, result.epoch !== null);
-      setEpoch(result.epoch);
-      if (op === "confirm" && result.epoch && intent === "connect") {
+      remote.registry.markTrust(row.id, row.revision, next !== null);
+      setEpoch(next);
+      if (op === "confirm" && next && intent === "connect") {
         await connect({ ...row, savedTrust: true });
       }
       setChoices(undefined);
@@ -290,7 +336,7 @@ export function LiveProfile({
         connect={() => connect(row)}
         locked={locked || busy}
         onSettings={() => show("settings")}
-        onVerify={() => show("connect")}
+        onVerify={firstConnection}
         row={row}
       />
       {intent && (

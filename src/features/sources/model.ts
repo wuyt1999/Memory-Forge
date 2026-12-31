@@ -51,6 +51,13 @@ export function isLab(id?: string | null) {
   );
 }
 
+// Keep "local" bound to existing Dev fixtures and their saved tabs.
+export const DEV_LOCAL = "dev-local";
+
+export function localProbeSource(id: string, snapshot?: Pick<import("../desktop/types").DesktopSnapshot, "personal" | "devLocal"> | null) {
+  return id === DEV_LOCAL || (id === "local" && !!snapshot?.personal && !snapshot.devLocal);
+}
+
 export const LOCAL_SOURCE: SessionSource = {
   id: "local",
   kind: "local",
@@ -84,6 +91,8 @@ const mutations = new Set([
   "session_edit_message",
   "session_restore_message",
   "session_erase_messages",
+  "session_turn_plan",
+  "session_delete_turns",
   "session_delete_edit_log",
   "session_clear_edit_logs",
 ]);
@@ -98,6 +107,12 @@ export function permits(source: SessionSource, command: string) {
   // The dedicated SSH Lab uses ssh_lab_remote exclusively.
   if (isLab(source.id) || !canBrowse(source)) {
     return false;
+  }
+  if (command === "session_local_probe") {
+    return (source.id === DEV_LOCAL || source.id === "local") && source.canEdit;
+  }
+  if (command === "codex_export_copy") {
+    return source.kind === "local";
   }
   if (metadataCommands.has(command)) {
     return source.canManageMetadata ?? source.kind !== "ssh";

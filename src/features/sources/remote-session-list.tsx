@@ -1,4 +1,5 @@
-import { RecoveryNotice } from "./write-recovery";
+import { useWriting } from "./write-state";
+import { RecoveryNotice, WriteStatus } from "./write-recovery";
 import {
   ChevronDown,
   Folder,
@@ -155,6 +156,40 @@ function groupSessions(
     groups.set(row.cwd, items);
   }
   return groups;
+}
+
+function RemoteToolbar({ listBusy, refresh }: { listBusy: boolean; refresh: () => void }) {
+  const { remote, t } = useDesktop();
+  const writing = useWriting(remote.target.id);
+  return (
+    <div className="flex items-center justify-between gap-1">
+      <span className="hud-mono text-[var(--cyan-fg)]">
+        SSH · {remote.target.label}
+      </span>
+      <div className="flex gap-1">
+        <button
+          aria-label={t("session.refresh")}
+          className="hud-btn"
+          disabled={writing || listBusy}
+          onClick={refresh}
+          title={t("session.refresh")}
+          type="button"
+        >
+          <RefreshCw className="size-3.5" />
+        </button>
+        <button
+          aria-label={t("ssh.disconnect")}
+          className="hud-btn"
+          disabled={writing}
+          onClick={() => remote.connection.disconnect()}
+          title={t("ssh.disconnect")}
+          type="button"
+        >
+          <Unplug className="size-3.5" />
+        </button>
+      </div>
+    </div>
+  );
 }
 
 export function RemoteSessionList({ editSlot, register }: {
@@ -544,33 +579,9 @@ export function RemoteSessionList({ editSlot, register }: {
   return (
     <aside className="flex h-full min-h-0 flex-col border-[var(--line-hair)] border-r bg-[var(--bg-rack)] text-xs">
       <header className="border-[var(--line-hair)] border-b p-3">
-        <div className="flex items-center justify-between gap-1">
-          <span className="hud-mono text-[var(--cyan-fg)]">
-            SSH · {remote.target.label}
-          </span>
-          <div className="flex gap-1">
-            <button
-              aria-label={t("session.refresh")}
-              className="hud-btn"
-              disabled={listBusy}
-              onClick={() => setRevision((n) => n + 1)}
-              title={t("session.refresh")}
-              type="button"
-            >
-              <RefreshCw className="size-3.5" />
-            </button>
-            <button
-              aria-label={t("ssh.disconnect")}
-              className="hud-btn"
-              onClick={() => connection.disconnect()}
-              title={t("ssh.disconnect")}
-              type="button"
-            >
-              <Unplug className="size-3.5" />
-            </button>
-          </div>
-        </div>
+        <RemoteToolbar listBusy={listBusy} refresh={refreshAfterWrite} />
         <SessionCount live={live} shown={shown} total={total} />
+        <WriteStatus source={remote.target.id} />
         <RecoveryNotice source={remote.target.id} />
         <RemoteIntegrity
           editSlot={editSlot}

@@ -52,9 +52,14 @@ import {
 } from "@/features/desktop/api";
 import type { MessageKey } from "@/features/desktop/i18n";
 import { eligibleMessage, RemoteActionsContext, withinLimit } from "@/features/sources/remote-message-actions";
+import { TurnDialog } from "./turn-dialog";
 import { useDesktop } from "@/features/desktop/provider";
+import { localProbeSource } from "@/features/sources/model";
+import { useSpectrumFocus } from "./use-spectrum-focus";
+import { RangeLabel, rangeBlocker, spectrumRange } from "./spectrum-range";
+import { useLocalWriteProbe } from "./local-write-probe";
 import { CodexWriteWarning, useCodexWrite } from "./codex-write-report";
-import { hasBackupWrite, nativeCodexArchive, readOnlyCodex } from "@/features/desktop/write-safety";
+import { hasBackupWrite, nativeCodexArchive, packedCodex, readOnlyCodex } from "@/features/desktop/write-safety";
 import type {
   EditLogEntry,
   EditorTarget,
@@ -184,7 +189,6 @@ export function SessionDetail({ editSlotRef }: {
 
   const sessionDetail = state.sessionDetail;
   const sessions = state.sessions;
-  const roleFilter = state.roleFilter;
   const selectedSessionKey = state.selectedSessionKey;
   const showEditLog = state.showEditLog;
   const sessionStatus = state.sessionStatus;
@@ -237,13 +241,14 @@ export function SessionDetail({ editSlotRef }: {
   const [tempAlias, setTempAlias] = useState("");
 
   // Context DNA Range Selection & Hover Telemetry
-  const [dnaRangeStart, setDnaRangeStart] = useState<number | null>(null);
+  const [anchor, setAnchor] = useState<{ blocks: TimelineBlock[]; index: number } | null>(null);
   const [dnaRangeEnd, setDnaRangeEnd] = useState<number | null>(null);
   const [hoveredDnaIdx, setHoveredDnaIdx] = useState<number | null>(null);
   const [hoveredRail, setHoveredRail] = useState<{
     idx: number;
     offsetTop: number;
   } | null>(null);
+  const [selectedOnly, setSelectedOnly] = useState(false);
   const [isDraggingDna, setIsDraggingDna] = useState(false);
   const [batchErasing, setBatchErasing] = useState(false);
 
@@ -260,7 +265,7 @@ export function SessionDetail({ editSlotRef }: {
       cancelEdit: () => frameHandlersRef.current?.cancelEdit(),
       syncDraft: (targetId, content) =>
         frameHandlersRef.current?.syncDraft(targetId, content),
-      commitEdit: (content) => frameHandlersRef.current?.commitEdit(content),
+      commitEdit: (content, token) => frameHandlersRef.current?.commitEdit(content, token),
       openContextMenu: (e, block) =>
         frameHandlersRef.current?.openContextMenu(e, block),
       erase: (block) => frameHandlersRef.current?.erase(block),
@@ -318,14 +323,27 @@ export function SessionDetail({ editSlotRef }: {
   const terminalMenuRef = useRef<HTMLDivElement>(null);
   const exportMenuRef = useRef<HTMLDivElement>(null);
 
+  const clearSpectrumRange = useCallback(() => {
+    setAnchor(null);
+    setDnaRangeEnd(null);
+    setSelectedOnly(false);
+    setIsDraggingDna(false);
+  }, []);
+
   useEffect(() => {
     activeSessionKeyRef.current = selectedSessionKey;
-    setDnaRangeStart(null);
-    setDnaRangeEnd(null);
+    clearSpectrumRange();
     setTerminalMenuOpen(false);
     setEditorMenuOpen(false);
     setExportMenuOpen(false);
-  }, [selectedSessionKey]);
+  }, [selectedSessionKey, clearSpectrumRange]);
+
+  // Cell boundaries can change on refresh, including when more remote rows arrive.
+  useEffect(() => {
+    if (anchor && anchor.blocks !== sessionDetail?.blocks) {
+      clearSpectrumRange();
+    }
+  }, [anchor, clearSpectrumRange, sessionDetail?.blocks]);
 
   useEffect(() => {
     const onMouseUp = () => setIsDraggingDna(false);
@@ -450,9 +468,9 @@ export function SessionDetail({ editSlotRef }: {
   const hasExportableToolCalls = blocks.some(
     (block) => (block.toolCalls?.length ?? 0) > 0
   );
-  const protectedCodex = readOnlyCodex(activePlatform, sessionDetail?.sessionKey);
+  const protectedCodex = readOnlyCodex(activePlatform, sessionDetail?.sessionKey, sessionDetail);
   const canExportRawJsonl =
-    !protectedCodex && isTauriRuntime && ["claude", "codex", "pi"].includes(activePlatform);
+    api.source.kind === "local" && isTauriRuntime && ["claude", "codex", "pi"].includes(activePlatform);
 
   const kiroExecutionPlaceholderBlocks = useMemo(() => {
     if (activePlatform !== "kiro-ide") return [];
@@ -464,31 +482,7 @@ export function SessionDetail({ editSlotRef }: {
     );
   }, [activePlatform, blocks]);
 
-  // Filtered blocks for Causal Tape
-  const roleBlocks = useMemo(() => {
-    if (roleFilter === "all") return blocks;
-    if (roleFilter === "spike") {
-      return blocks.filter(
-        (_, idx) => (blockTokensList[idx] ?? 0) >= SPIKE_TOKEN_THRESHOLD
-      );
-    }
-    return blocks.filter((b) => b.role === roleFilter);
-  }, [blockTokensList, blocks, roleFilter]);
-
-  const searchNeedle = inlineSearch.trim().toLowerCase();
-  const foldReplies = snapshot?.settings.foldCodexReplies;
-  const groupReplies = activePlatform === "codex" && roleFilter === "all";
-  const prepend = sessionDetail?.remoteView?.edge === "latest";
-  const remoteControls = useContext(RemoteActionsContext);
-  const inlineRemote = remoteControls?.editor;
-  const editingId = inlineRemote?.block.id ?? (!editingBlock?.sessionKey ||
-    editingBlock.sessionKey === sessionDetail?.sessionKey ? editingBlock?.id : undefined);
-  const { filteredBlocks, blockIndexById, headers } = useMemo(
-    () => projectReplies(roleBlocks, groupReplies, expandedKeys, searchNeedle, editingId, prepend, foldReplies),
-    [roleBlocks, groupReplies, expandedKeys, searchNeedle, editingId, prepend, foldReplies]
-  );
-
-  // Calibrated DNA Spectrum Buckets (caps DOM nodes at 56 even on 1000-message sessions!)
+  // Group long sessions without losing the original inclusive block bounds.
   const dnaCells = useMemo<DnaCellBucket[]>(() => {
     if (blocks.length === 0) return [];
     const bucketSize = Math.max(1, Math.ceil(blocks.length / MAX_DNA_CELLS));
@@ -585,6 +579,54 @@ export function SessionDetail({ editSlotRef }: {
     return cells;
     }, [activePlatform, blockTokensList, blocks, forgedByTarget, locale, t]);
 
+  const dnaRangeStart = anchor?.blocks === blocks ? anchor.index : null;
+  const remoteControls = useContext(RemoteActionsContext);
+  const remoteRange = Boolean(sessionDetail?.remoteView);
+  const [turns, setTurns] = useState<{ detail: typeof sessionDetail; blocks: TimelineBlock[] }>();
+  const canEraseRange = remoteRange ? Boolean(remoteControls) : !protectedCodex && api.source.canEdit;
+  const range = useMemo(
+    () => spectrumRange(blocks, dnaCells, dnaRangeStart, dnaRangeEnd, canEraseRange, remoteRange),
+    [blocks, dnaCells, dnaRangeStart, dnaRangeEnd, canEraseRange, remoteRange]
+  );
+  const rangeReason = useMemo(() => {
+    if (!canEraseRange) {
+      return "range.unsupported";
+    }
+    if (remoteRange && remoteControls?.disabled) {
+      return "remote.busy";
+    }
+    return range && rangeBlocker(range.targets, remoteRange, sessionDetail?.platform === "codex");
+  }, [canEraseRange, range, remoteRange, remoteControls?.disabled, sessionDetail]);
+  // The spectrum spans all roles. Temporarily reveal the complete selection
+  // without overwriting the user's role filter or saved reply fold state.
+  const roleFilter = range ? "all" : state.roleFilter;
+
+  // Filtered blocks for Causal Tape
+  const roleBlocks = useMemo(() => {
+    if (selectedOnly && range) {
+      return range.selected;
+    }
+    if (roleFilter === "all") return blocks;
+    if (roleFilter === "spike") {
+      return blocks.filter(
+        (_, idx) => (blockTokensList[idx] ?? 0) >= SPIKE_TOKEN_THRESHOLD
+      );
+    }
+    return blocks.filter((b) => b.role === roleFilter);
+  }, [blockTokensList, blocks, roleFilter, range, selectedOnly]);
+
+  const searchNeedle = inlineSearch.trim().toLowerCase();
+  const foldReplies = snapshot?.settings.foldCodexReplies;
+  const groupReplies = activePlatform === "codex" && roleFilter === "all";
+  const prepend = sessionDetail?.remoteView?.edge === "latest";
+  const inlineRemote = remoteControls?.editor;
+  const editingId = inlineRemote?.block.id ?? (!editingBlock?.sessionKey ||
+    editingBlock.sessionKey === sessionDetail?.sessionKey ? editingBlock?.id : undefined);
+  const { filteredBlocks, blockIndexById, headers, hidden, hiddenTools, activity } = useMemo(
+    () => projectReplies(roleBlocks, groupReplies, expandedKeys, searchNeedle, editingId, prepend, foldReplies, range?.marks),
+    [roleBlocks, groupReplies, expandedKeys, searchNeedle, editingId, prepend, foldReplies, range?.marks]
+  );
+
   const maxDnaTok = useMemo(
     () => Math.max(3000, ...dnaCells.map((c) => c.tokens)),
     [dnaCells]
@@ -593,7 +635,7 @@ export function SessionDetail({ editSlotRef }: {
   const estimateVirtualItemSize = useCallback(
     (index: number) => {
       const b = filteredBlocks[index];
-      if (b && headers.get(b.id)?.open === false) return 32;
+      if (b && hidden.has(b.id)) return 32;
       const isEd = Boolean(
         b &&
           editingBlock &&
@@ -603,7 +645,7 @@ export function SessionDetail({ editSlotRef }: {
       );
       return estimateMessageBlockSize(b, isEd);
     },
-    [editingBlock, filteredBlocks, headers, sessionDetail?.sessionKey]
+    [editingBlock, filteredBlocks, hidden, sessionDetail?.sessionKey]
   );
 
   const getVirtualItemKey = useCallback(
@@ -625,6 +667,27 @@ export function SessionDetail({ editSlotRef }: {
 
   const virtualItems = messageVirtualizer.getVirtualItems();
   useRemoteScroll(sessionDetail, messageVirtualizer, messageScrollRef, blockIndexById);
+
+  const reading = useSpectrumFocus({
+    blocks, rows: filteredBlocks, list: messageVirtualizer, viewport: messageScrollRef,
+    indices: blockIndexById, hidden, toggle: frameActions.toggleExpanded,
+  });
+  const locateCell = (id: string) => {
+    clearSpectrumRange();
+    if (state.roleFilter !== "all" && !blockIndexById.has(id)) {
+      dispatch({ type: "setRoleFilter", payload: "all" });
+    }
+    reading.locate(id);
+  };
+
+  const selectionIndex = range && !isDraggingDna
+    ? blockIndexById.get(range.selected[0].id)
+    : undefined;
+  useEffect(() => {
+    if (selectionIndex !== undefined) {
+      messageVirtualizer.scrollToIndex(selectionIndex, { align: "start" });
+    }
+  }, [messageVirtualizer, selectionIndex]);
 
   const matchingBlockIds = useMemo(() => {
     if (!searchNeedle) return [] as string[];
@@ -779,7 +842,7 @@ export function SessionDetail({ editSlotRef }: {
     });
   };
 
-  const handleCommitInlineEdit = async (content: string) => {
+  const handleCommitInlineEdit = async (content: string, token?: string) => {
     if (!editingBlock) return;
     const targetSessionKey = editingBlock.sessionKey ?? sessionDetail.sessionKey;
     const targetPlatform = editingBlock.platform ?? activePlatform;
@@ -794,7 +857,7 @@ export function SessionDetail({ editSlotRef }: {
           targets: [{ id: draft.id, text: draft.content }],
           inline: true,
           run: () => api.editMessage(
-            targetPlatform, draft.id, draft.content, targetSessionKey, draft.originalContent
+            targetPlatform, draft.id, draft.content, targetSessionKey, draft.originalContent, token
           ),
         });
       } finally {
@@ -893,14 +956,42 @@ export function SessionDetail({ editSlotRef }: {
     }
   };
 
+  const probeErase = async () => {
+    let token: string | undefined;
+    if (localProbeSource(api.source.id, snapshot) && activePlatform === "codex") {
+      const check = await api.probeLocalWrite(sessionDetail.sessionKey).catch(() => null);
+      if (activeSessionKeyRef.current !== sessionDetail.sessionKey) {
+        return null;
+      }
+      token = check?.state === "release" ? check.token ?? undefined : undefined;
+      if (token && packedCodex(sessionDetail)) {
+        dispatch({ type: "setSessionStatus", payload: { tone: "error", message: t("turns.converted") } });
+        return null;
+      }
+      if (check?.state !== "free" && !token) {
+        dispatch({ type: "setSessionStatus", payload: { tone: "error", message: check?.reason || t("local.unknown") } });
+        return null;
+      }
+    }
+    return { token };
+  };
+
   const handleEraseBlock = async (block: TimelineBlock) => {
-    if (
-      !(await confirm({
-        title: t("session.erase"),
-        description: t("session.eraseConfirm"),
-        variant: "danger",
-      }))
-    ) {
+    if (packedCodex(sessionDetail)) {
+      return;
+    }
+    const check = await probeErase();
+    if (!check) {
+      return;
+    }
+    const { token } = check;
+    const accepted = await confirm({
+      title: t("session.erase"),
+      confirmLabel: token ? t("local.releaseClear") : undefined,
+      description: token ? t("local.releaseNotice") : t("session.eraseConfirm"),
+      variant: "danger",
+    });
+    if (!accepted || activeSessionKeyRef.current !== sessionDetail.sessionKey) {
       return;
     }
     if (activePlatform === "codex") {
@@ -908,7 +999,7 @@ export function SessionDetail({ editSlotRef }: {
       return writeCodex({
         key: sessionDetail.sessionKey,
         targets: [{ id, text: "" }],
-        run: () => api.editMessage(activePlatform, id, "", sessionDetail.sessionKey, block.content),
+        run: () => api.editMessage(activePlatform, id, "", sessionDetail.sessionKey, block.content, token),
       });
     }
     try {
@@ -952,8 +1043,7 @@ export function SessionDetail({ editSlotRef }: {
       api.getEditLog(activePlatform, targetSessionKey),
     ]).catch(() => null);
     if (reloaded) applyReloaded(targetSessionKey, reloaded[0], reloaded[1]);
-    setDnaRangeStart(null);
-    setDnaRangeEnd(null);
+    clearSpectrumRange();
     dispatch({
       type: "setSessionStatus",
       payload: result.error
@@ -972,33 +1062,47 @@ export function SessionDetail({ editSlotRef }: {
     });
   };
 
-  const handleBatchEraseDnaRange = async () => {
-    if (dnaRangeStart === null || dnaRangeEnd === null) return;
-    const loCell = dnaCells[Math.min(dnaRangeStart, dnaRangeEnd)];
-    const hiCell = dnaCells[Math.max(dnaRangeStart, dnaRangeEnd)];
-    if (!loCell || !hiCell) return;
-
-    const targetBlocks = blocks
-      .slice(loCell.startIndex, hiCell.endIndex + 1)
-      .filter((b) => b.editable !== false && b.content.trim().length > 0);
-
-    if (targetBlocks.length === 0) return;
-    const range = { start: loCell.startIndex + 1, end: hiCell.endIndex + 1 };
+  const confirmBatchErase = async (bounds: { start: number; end: number }, count: number) => {
+    const check = await probeErase();
+    if (!check) {
+      return null;
+    }
+    const { token } = check;
+    const description = t(
+      hasBackupWrite(snapshot, activePlatform)
+        ? "hud.batchEraseDesc"
+        : "hud.batchEraseDescNoBackup",
+      { count }
+    );
     if (
       !(await confirm({
-        title: t("hud.batchEraseTitle", range),
-        description: t(
-          hasBackupWrite(snapshot, activePlatform)
-            ? "hud.batchEraseDesc"
-            : "hud.batchEraseDescNoBackup",
-          { count: targetBlocks.length }
-        ),
+        title: t("hud.batchEraseTitle", bounds),
+        confirmLabel: token ? t("local.releaseClear") : undefined,
+        description: token ? [description, t("local.releaseNotice")].join(" ") : description,
         variant: "danger",
       }))
     ) {
-      return;
+      return null;
     }
 
+    return check;
+  };
+
+  const handleBatchEraseDnaRange = async () => {
+    if (!range?.targets.length || batchErasing || rangeReason) {
+      return;
+    }
+    const targetBlocks = range.targets;
+    if (remoteRange) {
+      remoteControls?.eraseRange(targetBlocks);
+      return;
+    }
+    const check = await confirmBatchErase(
+      { start: range.start + 1, end: range.end + 1 }, targetBlocks.length
+    );
+    if (!check || activeSessionKeyRef.current !== sessionDetail.sessionKey) {
+      return;
+    }
     const targetSessionKey = sessionDetail.sessionKey;
     const rows = targetBlocks.map((b) => ({
       editTarget: b.editTarget || b.id,
@@ -1010,11 +1114,10 @@ export function SessionDetail({ editSlotRef }: {
         await writeCodex({
           key: targetSessionKey,
           targets: rows.map((row) => ({ id: row.editTarget, text: "" })),
-          run: () => api.eraseMessages(activePlatform, targetSessionKey, rows),
+          run: () => api.eraseMessages(activePlatform, targetSessionKey, rows, check.token),
           batch: true,
         });
-        setDnaRangeStart(null);
-        setDnaRangeEnd(null);
+        clearSpectrumRange();
         return;
       }
       await eraseOtherMessages(targetSessionKey, rows);
@@ -1046,7 +1149,8 @@ export function SessionDetail({ editSlotRef }: {
       scrollToBlockId(targetCell.representativeId);
       return;
     }
-    setDnaRangeStart(Math.max(0, maxIdx - 1));
+    setSelectedOnly(false);
+    setAnchor({ blocks, index: Math.max(0, maxIdx - 1) });
     setDnaRangeEnd(maxIdx);
     scrollToBlockId(targetCell.representativeId);
   };
@@ -1111,7 +1215,9 @@ export function SessionDetail({ editSlotRef }: {
         sessionDetail.sessionKey,
         target
       );
-      if (activeSessionKeyRef.current !== sessionDetail.sessionKey) return;
+      if (activeSessionKeyRef.current !== sessionDetail.sessionKey) {
+      return;
+    }
       const updatedBlocks = sessionDetail.blocks.map((b) =>
         (b.editTarget || b.id) === target ? { ...b, content: output } : b
       );
@@ -1147,7 +1253,9 @@ export function SessionDetail({ editSlotRef }: {
         sessionDetail.sessionKey,
         targets
       );
-      if (activeSessionKeyRef.current !== sessionDetail.sessionKey) return;
+      if (activeSessionKeyRef.current !== sessionDetail.sessionKey) {
+      return;
+    }
       const updatedBlocks = sessionDetail.blocks.map((block) => {
         const target = block.editTarget || block.id;
         const output = outputs[target];
@@ -1363,8 +1471,15 @@ export function SessionDetail({ editSlotRef }: {
     const fileName = `${safeExportFileName(sessionDetail.title || sessionDetail.sessionId)}.md`;
 
     if (isTauriRuntime) {
-      const saved = await api.exportMarkdown(fileName, content);
-      if (!saved) return;
+      try {
+        const saved = customSlice
+          ? await api.exportSelection(fileName, content)
+          : await api.exportMarkdown(fileName, content);
+        if (!saved) return;
+      } catch (error) {
+        dispatch({ type: "setSessionStatus", payload: { tone: "error", message: String(error) } });
+        return;
+      }
     } else {
       const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
       const url = URL.createObjectURL(blob);
@@ -1444,7 +1559,7 @@ export function SessionDetail({ editSlotRef }: {
         payload: { ...editingBlock, content },
       });
     },
-    commitEdit: (content) => void handleCommitInlineEdit(content),
+    commitEdit: (content, token) => void handleCommitInlineEdit(content, token),
     openContextMenu: (e, block) => {
       const targetId = block.editTarget || block.id;
       const isEditingThis =
@@ -1481,26 +1596,15 @@ export function SessionDetail({ editSlotRef }: {
   const selectedRow = sessions.find(
     (s) => s.platform === activePlatform && s.sessionKey === sessionDetail.sessionKey
   );
+  const localTurnAccess = api.source.kind === "local" && api.source.canEdit &&
+    !nativeCodexArchive(activePlatform, sessionDetail.sessionKey) &&
+    (!protectedCodex || Boolean(selectedRow?.editable));
+  const protectedLabel = localTurnAccess ? "turns.available" : "sources.readOnly";
+  const canDeleteTurns = !detailLoading && isTauriRuntime && activePlatform === "codex" &&
+    (remoteRange ? Boolean(remoteControls) : localTurnAccess);
   const isStarred = selectedRow?.favorite;
   const resumeCommand = sessionDetail.commands?.resume;
   const forkCommand = sessionDetail.commands?.fork;
-
-  const hasDnaRange =
-    dnaRangeStart !== null &&
-    dnaRangeEnd !== null &&
-    dnaRangeStart !== dnaRangeEnd;
-  const loDnaIdx = hasDnaRange ? Math.min(dnaRangeStart, dnaRangeEnd) : null;
-  const hiDnaIdx = hasDnaRange ? Math.max(dnaRangeStart, dnaRangeEnd) : null;
-  const rangeTurnStart =
-    loDnaIdx !== null ? (dnaCells[loDnaIdx]?.startIndex ?? 0) : 0;
-  const rangeTurnEnd =
-    hiDnaIdx !== null ? (dnaCells[hiDnaIdx]?.endIndex ?? 0) : 0;
-  const rangeTokSum =
-    loDnaIdx !== null && hiDnaIdx !== null
-      ? dnaCells
-          .slice(loDnaIdx, hiDnaIdx + 1)
-          .reduce((acc, c) => acc + c.tokens, 0)
-      : 0;
 
   return (
     <section className="relative flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-void)]">
@@ -1511,6 +1615,15 @@ export function SessionDetail({ editSlotRef }: {
       )}
 
       {statusToast}
+      {sessionDetail.blocks[0]?.sourceMeta?.displayLimited === true && (
+        <p className="px-3 py-1 text-[var(--amber-fg)] text-xs" role="status">
+          {t("turns.limited")}
+        </p>
+      )}
+      {canDeleteTurns && turns?.detail === sessionDetail && (
+        <TurnDialog detail={sessionDetail} blocks={turns.blocks} controls={remoteControls}
+          close={() => { setTurns(undefined); clearSpectrumRange(); }} />
+      )}
 
       {/* ==================== 40PX COMPACT 1-ROW STAGE HEADER ==================== */}
       <header className="@container z-20 flex h-[40px] shrink-0 items-center gap-2 border-b border-[var(--line-hair)] bg-[var(--bg-panel)] px-3">
@@ -1523,9 +1636,9 @@ export function SessionDetail({ editSlotRef }: {
           {PLATFORM_LABELS[activePlatform] ?? activePlatform}
         </span>
 
-        {protectedCodex && (
+        {(protectedCodex || packedCodex(sessionDetail)) && (
           <span className="shrink-0 text-[11px] text-[var(--cyan-fg)]">
-            {sessionDetail.sessionKey.endsWith(".jsonl.zst") ? "Zstd" : t("session.archiveView")} · {t("sources.readOnly")}
+            {packedCodex(sessionDetail) ? "Zstd" : t("session.archiveView")} · {t(protectedCodex ? protectedLabel : "hud.safeWriteBadge")}
           </span>
         )}
 
@@ -1697,6 +1810,19 @@ export function SessionDetail({ editSlotRef }: {
             </div>
           )}
 
+          {canExportRawJsonl && !api.source.localTools && activePlatform === "codex" && (
+            <button
+              type="button"
+              className="hud-btn"
+              disabled={exportingRawJsonl}
+              title={t("session.exportPlainJsonl")}
+              aria-label={t("session.exportPlainJsonl")}
+              onClick={handleExportRawJsonl}
+            >
+              <FileText className="size-3.5" />
+              JSONL
+            </button>
+          )}
           {/* Export Split Popover */}
           <div className="relative" hidden={!api.source.localTools} ref={exportMenuRef}>
             <button
@@ -2008,6 +2134,12 @@ export function SessionDetail({ editSlotRef }: {
             {t("hud.dnaTitle")}
           </span>
 
+          {reading.index !== undefined && (
+            <span className="shrink-0 font-semibold text-[var(--cyan-fg)] tabular-nums" data-testid="spectrum-position">
+              #{String(reading.index + 1).padStart(String(blocks.length).length, "0")}
+            </span>
+          )}
+
           {/* Integrated Inline Session Search */}
           <div className="flex h-[22px] w-44 items-center gap-1.5 rounded-[3px] border border-[var(--line-hair)] bg-[var(--bg-panel)] px-2 transition-all focus-within:w-56 focus-within:border-[var(--cyan-line)]">
             <Search className="size-3 shrink-0 text-[var(--text-low)]" />
@@ -2099,6 +2231,13 @@ export function SessionDetail({ editSlotRef }: {
             </span>
           )}
 
+          {canDeleteTurns && !range && (
+            <button type="button" className="hud-btn h-[22px] shrink-0 px-2 text-[11px]"
+              disabled={remoteControls?.disabled || batchErasing}
+              onClick={() => setTurns({ detail: sessionDetail, blocks: [] })}>
+              {t("turns.title")}
+            </button>
+          )}
           {/* Compact Role / Signal Filter Micro-Tabs */}
           <div className="ml-auto flex shrink-0 items-center gap-0.5">
             {(
@@ -2115,7 +2254,10 @@ export function SessionDetail({ editSlotRef }: {
                 <button
                   key={key}
                   type="button"
-                  onClick={() => dispatch({ type: "setRoleFilter", payload: key })}
+                  onClick={() => {
+                    clearSpectrumRange();
+                    dispatch({ type: "setRoleFilter", payload: key });
+                  }}
                   className={cn(
                     "rounded-[3px] border px-1.5 py-0.5 text-[10.5px] transition-colors",
                     active
@@ -2137,16 +2279,6 @@ export function SessionDetail({ editSlotRef }: {
           className="flex h-[26px] w-full items-end gap-[2px] overflow-hidden rounded-[3px] border border-[var(--line-hair)] bg-[repeating-linear-gradient(90deg,var(--line-subtle)_0_1px,transparent_1px_20px)] bg-[var(--bg-void)] px-1.5 pt-1 pb-[2px]"
         >
           {(() => {
-            const firstVisFiltered = virtualItems[0]?.index ?? -1;
-            const lastVisFiltered =
-              virtualItems[virtualItems.length - 1]?.index ?? -1;
-            const visIds = new Set<string>();
-            if (firstVisFiltered >= 0 && lastVisFiltered >= firstVisFiltered) {
-              for (let vi = firstVisFiltered; vi <= lastVisFiltered; vi++) {
-                const id = filteredBlocks[vi]?.id;
-                if (id) visIds.add(id);
-              }
-            }
             const showCellLabels = dnaCells.length <= 12;
 
             return dnaCells.map((cell, idx) => {
@@ -2158,30 +2290,35 @@ export function SessionDetail({ editSlotRef }: {
                   : cell.role === "user"
                     ? "var(--cyan)"
                     : "var(--asst-bar)";
-              const inRange =
-                loDnaIdx !== null &&
-                hiDnaIdx !== null &&
-                idx >= loDnaIdx &&
-                idx <= hiDnaIdx;
+              const inRange = range && idx >= range.lo && idx <= range.hi;
               const isHovered = hoveredDnaIdx === idx;
-              const inViewport = blocks
-                .slice(cell.startIndex, cell.endIndex + 1)
-                .some((b) => visIds.has(b.id));
+              const current = reading.index !== undefined &&
+                cell.startIndex <= reading.index && reading.index <= cell.endIndex;
+              const label = cell.startIndex === cell.endIndex
+                ? `#${cell.startIndex + 1}`
+                : `#${cell.startIndex + 1}–#${cell.endIndex + 1}`;
+              const role = t(`session.filter.${cell.role}`);
 
               return (
-                <div
-                  key={`${cell.startIndex}-${cell.endIndex}`}
+                <button
+                  type="button"
+                  key={cell.startIndex}
+                  aria-label={`${label} · ${role}`}
+                  aria-current={current ? "location" : undefined}
+                  data-spectrum-current={current ? reading.index : undefined}
                   onClick={() => {
-                    if (!hasDnaRange) {
-                      setDnaRangeStart(null);
-                      setDnaRangeEnd(null);
-                      scrollToBlockId(cell.representativeId);
+                    if (!range) {
+                      locateCell(cell.representativeId);
                     }
                   }}
                   onMouseDown={(e) => {
+                    if (e.button !== 0) {
+                      return;
+                    }
                     e.preventDefault();
+                    setSelectedOnly(false);
                     setIsDraggingDna(true);
-                    setDnaRangeStart(idx);
+                    setAnchor({ blocks, index: idx });
                     setDnaRangeEnd(idx);
                   }}
                   onMouseEnter={() => {
@@ -2191,55 +2328,69 @@ export function SessionDetail({ editSlotRef }: {
                   className={cn(
                     "relative flex h-full min-w-0 flex-1 cursor-pointer flex-col justify-end rounded-[1.5px] px-[1px] transition-colors",
                     showCellLabels && "max-w-[76px] px-1",
-                    inRange
-                      ? "bg-[var(--crimson-dim)] ring-1 ring-[var(--crimson)]"
-                      : isHovered
-                        ? "bg-[var(--cyan-dim)]"
-                        : inViewport
-                          ? "border-b-2 border-b-[var(--cyan)] bg-[var(--line-subtle)]"
-                          : "hover:bg-[var(--line-subtle)]"
+                    inRange && "bg-[var(--crimson-dim)] ring-1 ring-[var(--crimson)]",
+                    current && !inRange && "bg-[var(--cyan-dim)] ring-2 ring-[var(--cyan)]",
+                    current && inRange && "shadow-[inset_0_2px_var(--cyan)]",
+                    !(current || inRange) && (isHovered ? "bg-[var(--cyan-dim)]" : "hover:bg-[var(--line-subtle)]")
                   )}
                 >
                   {showCellLabels && (
-                    <div className="hud-mono mb-[1px] flex items-center justify-between overflow-hidden text-[9.5px] leading-none whitespace-nowrap text-[var(--text-low)]">
+                    <span className={cn(
+                      "hud-mono mb-[1px] flex items-center justify-between overflow-hidden text-[9.5px] leading-none whitespace-nowrap",
+                      current ? "font-bold text-[var(--cyan-fg)]" : "text-[var(--text-low)]"
+                    )}>
                       <span>{String(cell.startIndex + 1).padStart(2, "0")}</span>
                       <span>{formatTokenCount(cell.tokens)}</span>
-                    </div>
+                    </span>
                   )}
                   <span
                     className="w-full rounded-t-[1.5px] transition-[height] duration-150"
                     style={{
                       height: `${Math.max(16, Math.round(ratio * (showCellLabels ? 62 : 94)))}%`,
                       backgroundColor: barColor,
-                      opacity: isHovered || inRange || cell.spike || cell.forged ? 1 : 0.82,
+                      opacity: current || isHovered || inRange || cell.spike || cell.forged ? 1 : 0.82,
                     }}
                   />
-                </div>
+                </button>
               );
             });
           })()}
         </div>
 
         {/* Range Splice Action Bar */}
-        {hasDnaRange && (
-          <div className="hud-mono flex items-center justify-between gap-2 rounded-[3px] border border-[var(--crimson-line)] bg-[var(--crimson-dim)] px-2.5 py-1 text-[10.5px]">
+        {range && (
+          <div className="hud-mono flex flex-wrap items-center justify-between gap-2 rounded-[3px] border border-[var(--crimson-line)] bg-[var(--crimson-dim)] px-2.5 py-1 text-[10.5px]">
             <div>
               <strong className="text-[var(--crimson-fg)]">
                 {t("hud.rangeSelected", {
-                  start: rangeTurnStart + 1,
-                  end: rangeTurnEnd + 1,
+                  start: range.start + 1,
+                  end: range.end + 1,
                 })}
               </strong>
-              <span className="ml-2 text-[var(--text-mid)]">
+              <span aria-live="polite" className="ml-2 text-[var(--text-hi)]">
+                {t(canEraseRange ? "hud.rangeCount" : "hud.rangeSize", {
+                  count: range.targets.length,
+                  total: range.selected.length,
+                })}
+              </span>
+              {rangeReason && <span className="ml-2">{t(rangeReason)}</span>}
+              <span className="ml-2 hidden text-[var(--text-mid)] xl:inline">
                 {t("hud.rangeTokens", {
-                  tokens: formatTokenCount(rangeTokSum),
+                  tokens: formatTokenCount(range.tokens),
                 })}
               </span>
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                disabled={protectedCodex || !api.source.canEdit || batchErasing}
+                className="hud-btn h-[22px] text-[10.5px]"
+                onClick={() => setSelectedOnly((value) => !value)}
+              >
+                {t(selectedOnly ? "hud.rangeContext" : "hud.rangeOnly")}
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(rangeReason) || batchErasing}
                 onClick={() => void handleBatchEraseDnaRange()}
                 className="hud-btn hud-btn-danger h-[22px] text-[10.5px]"
               >
@@ -2248,14 +2399,16 @@ export function SessionDetail({ editSlotRef }: {
                   {batchErasing ? t("hud.rangeErasing") : t("hud.rangeEraseBtn")}
                 </span>
               </button>
+              {canDeleteTurns && (
+                <button type="button" disabled={remoteControls?.disabled || batchErasing}
+                  onClick={() => setTurns({ detail: sessionDetail, blocks: range.selected })}
+                  className="hud-btn hud-btn-danger h-[22px] text-[10.5px]">
+                  {t("turns.range")}
+                </button>
+              )}
               <button
-                disabled={!api.source.localTools}
                 type="button"
-                onClick={() =>
-                  void handleExportMarkdown(
-                    blocks.slice(rangeTurnStart, rangeTurnEnd + 1)
-                  )
-                }
+                onClick={() => void handleExportMarkdown(range.selected)}
                 className="hud-btn h-[22px] text-[10.5px]"
               >
                 <Download className="size-3" />
@@ -2263,10 +2416,7 @@ export function SessionDetail({ editSlotRef }: {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setDnaRangeStart(null);
-                  setDnaRangeEnd(null);
-                }}
+                onClick={clearSpectrumRange}
                 className="hud-btn h-[22px] px-2 text-[10.5px]"
               >
                 {t("cancel")}
@@ -2310,6 +2460,10 @@ export function SessionDetail({ editSlotRef }: {
               if (!block) return null;
               const targetId = block.editTarget || block.id;
               const header = headers.get(block.id);
+              const reply = header?.reply;
+              const process = header?.process;
+              const mark = range?.marks.get(block.id);
+              const current = reading.id === block.id;
               const forgedInfo = forgedByTarget.get(targetId);
               const isEditingThis =
                 editingBlock?.id === targetId &&
@@ -2321,24 +2475,60 @@ export function SessionDetail({ editSlotRef }: {
                 <div
                   key={virtualItem.key}
                   ref={messageVirtualizer.measureElement}
-                  className="absolute top-0 left-0 w-full"
+                  className={cn(
+                    "absolute top-0 left-0 w-full",
+                    activity.has(block.id) && !hidden.has(block.id) && !mark &&
+                      "border-l-2 border-[var(--line-strong)] pl-3",
+                    current && "rounded-lg ring-1 ring-[var(--cyan)] ring-offset-2 ring-offset-[var(--bg-void)]",
+                    current && !mark && "bg-[var(--cyan-dim)]",
+                    mark && "rounded-lg border-l-[3px] pb-1",
+                    mark?.action === "erase" && "border-[var(--crimson)] bg-[var(--crimson-dim)]",
+                    mark?.action === "skip" && "border-[var(--text-low)] bg-[var(--bg-hover)]",
+                    mark?.action === "selected" && "border-[var(--cyan)] bg-[var(--cyan-dim)]"
+                  )}
+                  data-range-action={mark?.action}
+                  data-spectrum-current={current ? reading.index : undefined}
                   data-index={virtualItem.index}
                   style={{ transform: `translateY(${virtualItem.start}px)` }}
                 >
-                  {header && (
-                    <button
-                      aria-expanded={header.open}
-                      className="flex h-8 items-center gap-1 px-3 text-xs text-[var(--text-low)] hover:text-[var(--cyan)]"
-                      onClick={() => frameActions.toggleExpanded(header.key)}
-                      type="button"
-                    >
-                      <ChevronDown className={header.open ? "size-3" : "size-3 -rotate-90"} />
-                      {t(header.open ? "session.hideReply" : "session.showReply")}
-                    </button>
+                  {mark && <RangeLabel mark={mark} role={block.role} t={t} />}
+                  {(reply || process) && (
+                    <div className="flex flex-wrap items-center gap-x-1 text-xs text-[var(--text-low)]">
+                      {reply && (
+                        <button
+                          aria-expanded={reply.open}
+                          className="flex h-8 items-center gap-1 px-3 hover:text-[var(--cyan)]"
+                          onClick={() => frameActions.toggleExpanded(reply.key)}
+                          type="button"
+                        >
+                          <ChevronDown className={reply.open ? "size-3" : "size-3 -rotate-90"} />
+                          {t(reply.open ? "session.hideReply" : "session.showReply")}
+                        </button>
+                      )}
+                      {process && (
+                        <button
+                          aria-expanded={process.open}
+                          className="flex min-h-8 max-w-full items-center gap-2 rounded-md px-3 hover:bg-[var(--bg-hover)] hover:text-[var(--cyan)]"
+                          onClick={() => frameActions.toggleExpanded(process.key)}
+                          type="button"
+                        >
+                          <ChevronDown className={process.open ? "size-3 shrink-0" : "size-3 shrink-0 -rotate-90"} />
+                          <span className="shrink-0 font-medium">{t("session.process")}</span>
+                          <span className="truncate tabular-nums">
+                            {[
+                              process.progress && t("session.process.progress", { count: process.progress }),
+                              process.thinking && t("session.process.thinking", { count: process.thinking }),
+                              process.tools && t("session.process.tools", { count: process.tools }),
+                            ].filter(Boolean).join(" · ")}
+                          </span>
+                        </button>
+                      )}
+                    </div>
                   )}
                   {activePlatform === "codex" && block.role === "user" && <BlockTime block={block} />}
-                  {header?.open !== false && <CausalFrame
+                  {!hidden.has(block.id) && <CausalFrame
                     actions={frameActions}
+                    hideTools={hiddenTools.has(block.id)}
                     arsenalPrompts={arsenalPrompts}
                     backupWrite={hasBackupWrite(snapshot, activePlatform)}
                     block={block}
@@ -2642,7 +2832,7 @@ export function SessionDetail({ editSlotRef }: {
             </button>
           )}
 
-          {msgCtxMenu.block.editable !== false && (
+          {!packedCodex(sessionDetail) && msgCtxMenu.block.editable !== false && (
             <>
               <div className="my-1 border-t border-[var(--line-subtle)]" />
               <button
@@ -3414,7 +3604,7 @@ type FrameActions = {
   startEdit: (block: TimelineBlock) => void;
   cancelEdit: () => void;
   syncDraft: (targetId: string, content: string) => void;
-  commitEdit: (content: string) => void;
+  commitEdit: (content: string, token?: string) => void;
   openContextMenu: (e: React.MouseEvent, block: TimelineBlock) => void;
   erase: (block: TimelineBlock) => void;
   eraseToolCall: (block: TimelineBlock, toolCall: ToolCallBlock) => void;
@@ -3450,8 +3640,8 @@ const InlineEditor = forwardRef<
     remote,
     progress,
     notice,
-    release,
-    blocked,
+    release: remoteRelease,
+    blocked: remoteBlocked,
     backupWrite,
     initialContent,
     original,
@@ -3490,6 +3680,9 @@ const InlineEditor = forwardRef<
     }, 400);
   };
 
+  const local = useLocalWriteProbe(targetId, savingEdit, remote);
+  const release = remoteRelease || !!local.token;
+  const blocked = remoteBlocked || local.blocked || (!!local.token && draft === original);
   const tooLong = remote && !withinLimit(draft);
   const saveLabel = t(release ? "remote.releaseSave" : "session.saveChanges");
   const cannotSave = savingEdit || blocked || tooLong || (remote && (!draft.trim() || draft === original));
@@ -3498,7 +3691,7 @@ const InlineEditor = forwardRef<
       return;
     }
     clearSyncTimer();
-    actions.commitEdit(draftRef.current);
+    actions.commitEdit(draftRef.current, local.token);
   };
 
   const cancel = () => {
@@ -3557,7 +3750,7 @@ const InlineEditor = forwardRef<
           value={draft}
         />
 
-        {notice}
+        {notice ?? local.notice}
         {tooLong && <p role="alert">{t("remote.textLimit")}</p>}
         {editError && (
           <div
@@ -3655,6 +3848,7 @@ const CausalFrame = memo(
       canFork: boolean;
       backupWrite: boolean;
       canEraseToolCalls: boolean;
+      hideTools: boolean;
       erasingToolCallId: string | null;
       loadingExecutionOutput?: boolean;
       expandedKeys: Set<string>;
@@ -3677,6 +3871,7 @@ const CausalFrame = memo(
       canFork,
       backupWrite,
       canEraseToolCalls,
+      hideTools,
       erasingToolCallId,
       loadingExecutionOutput,
       expandedKeys,
@@ -3944,16 +4139,18 @@ const CausalFrame = memo(
               >
                 <Pencil className="size-3" />
               </button>
-              <button
-                aria-label={controls ? t("remote.trash") : undefined}
-                disabled={controls?.disabled}
-                type="button"
-                onClick={onErase}
-                className="grid size-5 place-items-center rounded text-[var(--text-mid)] hover:bg-[var(--crimson-dim)] hover:text-[var(--crimson-fg)]"
-                title={t("hud.eraseShort")}
-              >
-                <Trash2 className="size-3" />
-              </button>
+              {!block.sourceMeta?.compressed && (
+                <button
+                  aria-label={controls ? t("remote.trash") : undefined}
+                  disabled={controls?.disabled}
+                  type="button"
+                  onClick={onErase}
+                  className="grid size-5 place-items-center rounded text-[var(--text-mid)] hover:bg-[var(--crimson-dim)] hover:text-[var(--crimson-fg)]"
+                  title={t("hud.eraseShort")}
+                >
+                  <Trash2 className="size-3" />
+                </button>
+              )}
             </>
           )}
         </div>
@@ -3998,7 +4195,7 @@ const CausalFrame = memo(
       )}
 
       {/* Semantic Tool Call Activity Rows */}
-      {block.toolCalls && block.toolCalls.length > 0 && (
+      {!hideTools && block.toolCalls && block.toolCalls.length > 0 && (
         <RinToolActivityList
           canErase={canEraseToolCalls}
           eraseLabel={t("session.eraseToolCall")}
@@ -4086,16 +4283,18 @@ const CausalFrame = memo(
                   <Pencil className="size-3" />
                   <span>{t("hud.editMemory")}</span>
                 </button>
-                <button
-                  aria-label={controls ? t("remote.trash") : undefined}
-                  disabled={controls?.disabled}
-                  type="button"
-                  onClick={onErase}
-                  className="inline-flex items-center gap-1 rounded-[5px] px-1.5 py-0.5 text-[11px] text-[var(--text-low)] hover:bg-[var(--crimson-dim)] hover:text-[var(--crimson-fg)]"
-                >
-                  <Trash2 className="size-3" />
-                  <span>{t("hud.eraseShort")}</span>
-                </button>
+                {!block.sourceMeta?.compressed && (
+                  <button
+                    aria-label={controls ? t("remote.trash") : undefined}
+                    disabled={controls?.disabled}
+                    type="button"
+                    onClick={onErase}
+                    className="inline-flex items-center gap-1 rounded-[5px] px-1.5 py-0.5 text-[11px] text-[var(--text-low)] hover:bg-[var(--crimson-dim)] hover:text-[var(--crimson-fg)]"
+                  >
+                    <Trash2 className="size-3" />
+                    <span>{t("hud.eraseShort")}</span>
+                  </button>
+                )}
               </>
             )}
             {isKiroPlaceholder && onLoadExecutionOutput && (

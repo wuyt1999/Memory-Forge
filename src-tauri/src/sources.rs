@@ -79,6 +79,8 @@ impl SourceInfo {
             }
             "session_edit_message"
             | "session_erase_messages"
+            | "session_turn_plan"
+            | "session_delete_turns"
             | "session_restore_message"
             | "session_delete_edit_log"
             | "session_clear_edit_logs"
@@ -102,7 +104,7 @@ struct Entry {
 }
 
 pub struct Sources {
-    #[cfg(feature = "personal")]
+    #[cfg(any(feature = "personal", feature = "ssh-lab"))]
     personal: crate::personal::Catalog,
     entries: Vec<Entry>,
     simulations: simulation::Simulations,
@@ -133,7 +135,7 @@ impl Sources {
         }
         Ok(Self {
             entries,
-            #[cfg(feature = "personal")]
+            #[cfg(any(feature = "personal", feature = "ssh-lab"))]
             personal: Default::default(),
             simulations: simulation::Simulations::default(),
             profiles: crate::lab::simulations(isolated).then(|| Store::new(data_dir.join("remote"))),
@@ -171,6 +173,21 @@ impl Sources {
         #[cfg(feature = "personal")]
         if id != "local" {
             return Err("Unknown personal source".into());
+        }
+        #[cfg(feature = "ssh-lab")]
+        if id == crate::personal::DEV_LOCAL {
+            let base = &self.entries.first().ok_or("Missing local source")?.db;
+            let data_dir = Path::new(&base.db_path).parent().ok_or("Missing Dev directory")?;
+            let mut scoped = crate::personal::dev_settings(&settings, data_dir)?;
+            let db = self.personal.resolve(command, args, &mut scoped, base.clone())?;
+            return Ok(SessionSource { db, settings: scoped });
+        }
+        #[cfg(feature = "ssh-lab")]
+        {
+            if id == "local" && self.profiles.is_some() && settings.lab.is_none() {
+                return Err("Missing Dev fixtures".into());
+            }
+            settings.local_access = None;
         }
         let simulated;
         let entry = if id.starts_with("ssh-") {

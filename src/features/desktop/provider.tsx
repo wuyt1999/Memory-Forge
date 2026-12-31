@@ -1,3 +1,4 @@
+import { isWriting } from "@/features/sources/write-state";
 import {
   createContext,
   type ReactNode,
@@ -11,7 +12,7 @@ import {
 } from "react";
 import { useRemoteLab } from "@/features/sources/remote-lab";
 import { useServerProfiles } from "@/features/sources/use-server-profiles";
-import { canBrowse, isLab, LOCAL_SOURCE, sourceCapabilities, type SessionSource } from "@/features/sources/model";
+import { canBrowse, DEV_LOCAL, isLab, LOCAL_SOURCE, sourceCapabilities, type SessionSource } from "@/features/sources/model";
 import { DesktopApi, loadDesktopSnapshot, updateDesktopSettings } from "@/features/desktop/api";
 import { getThemeSpec, resolveHudTheme } from "@/features/desktop/catalog";
 import { type MessageKey, translate } from "@/features/desktop/i18n";
@@ -56,6 +57,14 @@ function capTabs(
   return next;
 }
 
+// Lab sample IDs and SSH handles are opaque. Only normalize absolute local paths.
+const absolutePath = /^(?:[A-Za-z]:[\\/]|\/)/;
+function restoredKey(platform: string, key: string) {
+  return platform === "codex" && absolutePath.test(key) && key.endsWith(".jsonl.zst")
+    ? key.slice(0, -4)
+    : key;
+}
+
 function loadInitialTabs(): OpenSessionTab[] {
   try {
     const raw = localStorage.getItem(OPEN_TABS_STORAGE_KEY);
@@ -66,7 +75,15 @@ function loadInitialTabs(): OpenSessionTab[] {
       (x): x is OpenSessionTab =>
         Boolean(x && typeof x.platform === "string" && typeof x.sessionKey === "string")
     );
-    return capTabs(orderPinnedFirst(valid), new Set());
+    const tabs = new Map<string, OpenSessionTab>();
+    for (const tab of orderPinnedFirst(valid)) {
+      const sessionKey = restoredKey(tab.platform, tab.sessionKey);
+      const id = sessionTabKey(tab.platform, sessionKey);
+      if (!tabs.has(id)) {
+        tabs.set(id, { ...tab, sessionKey });
+      }
+    }
+    return capTabs([...tabs.values()], new Set());
   } catch {
     return [];
   }
@@ -94,7 +111,10 @@ const cachedTheme = loadCachedTheme();
 function loadInitialSelection(tabs: OpenSessionTab[]) {
   try {
     const saved = localStorage.getItem(ACTIVE_TAB_STORAGE_KEY);
-    const tab = tabs.find((t) => sessionTabKey(t.platform, t.sessionKey) === saved);
+    const tab = tabs.find((t) =>
+      sessionTabKey(t.platform, t.sessionKey) === saved ||
+      (t.platform === "codex" && saved === sessionTabKey(t.platform, `${t.sessionKey}.zst`))
+    );
     if (tab) {
       return { selectedSessionPlatform: tab.platform, selectedSessionKey: tab.sessionKey };
     }
@@ -497,13 +517,14 @@ function appReducer(state: AppState, action: AppAction): AppState {
 // belongs to exactly one source. Never keep message snapshots in inactive workspaces.
 interface Workspaces {
   active: string;
+  fallback: string;
   generation: number;
   state: AppState;
   saved: Map<string, AppState>;
 }
 
 type WorkspaceAction =
-  | { resetLocal: true }
+  | { resetLocal: string }
   | { revokeLab: true }
   | { available: Set<string> }
   | { switchTo: string }
@@ -511,7 +532,7 @@ type WorkspaceAction =
 
 function revokeWorkspaces(current: Workspaces, invalid: (id: string) => boolean): Workspaces {
   const next = invalid(current.active)
-    ? workspaceReducer(current, { switchTo: LOCAL_SOURCE.id })
+    ? workspaceReducer(current, { switchTo: current.fallback })
     : current;
   const saved = new Map(next.saved);
   for (const id of saved.keys()) {
@@ -525,8 +546,8 @@ function revokeWorkspaces(current: Workspaces, invalid: (id: string) => boolean)
 function workspaceReducer(current: Workspaces, event: WorkspaceAction): Workspaces {
   if ("resetLocal" in event) {
     const saved = new Map(current.saved);
-    saved.delete(LOCAL_SOURCE.id);
-    if (current.active !== LOCAL_SOURCE.id) {
+    saved.delete(event.resetLocal);
+    if (current.active !== event.resetLocal) {
       return { ...current, saved };
     }
     return {
@@ -540,7 +561,10 @@ function workspaceReducer(current: Workspaces, event: WorkspaceAction): Workspac
     return revokeWorkspaces(current, isLab);
   }
   if ("available" in event) {
-    return revokeWorkspaces(current, (id) => id.startsWith("ssh-") && !event.available.has(id));
+    const fallback = event.available.has(DEV_LOCAL) ? DEV_LOCAL : LOCAL_SOURCE.id;
+    return revokeWorkspaces({ ...current, fallback }, (id) =>
+      (id.startsWith("ssh-") || id === DEV_LOCAL) && !event.available.has(id)
+    );
   }
   if ("switchTo" in event) {
     if (event.switchTo === current.active) {
@@ -565,7 +589,7 @@ function workspaceReducer(current: Workspaces, event: WorkspaceAction): Workspac
       selectedSessionPlatform: null,
     };
     saved.delete(event.switchTo);
-    return { active: event.switchTo, generation: current.generation + 1, saved, state };
+    return { active: event.switchTo, fallback: current.fallback, generation: current.generation + 1, saved, state };
   }
   // Also reject A's first response after A -> B -> A.
   if (current.generation !== event.generation) {
@@ -600,6 +624,7 @@ type DesktopContextValue = {
   setCloseToTrayOnClose: (enabled: boolean) => Promise<void>;
   setLaunchOnStartup: (enabled: boolean) => Promise<void>;
   setReduceMotion: (enabled: boolean) => Promise<void>;
+  setHideEmptySessions: (enabled: boolean) => Promise<void>;
 };
 
 const GLOBAL_DESKTOP_CTX_KEY = "__MEMORY_FORGE_DESKTOP_CTX__";
@@ -620,12 +645,14 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const [workspace, send] = useReducer(workspaceReducer, {
     active: LOCAL_SOURCE.id,
+    fallback: LOCAL_SOURCE.id,
     generation: 0,
     state: initialAppState,
     saved: new Map<string, AppState>(),
   });
   const { active, state, generation } = workspace;
-  const local = active === LOCAL_SOURCE.id ? state : workspace.saved.get(LOCAL_SOURCE.id);
+  const accessId = snapshot?.devLocal ? DEV_LOCAL : LOCAL_SOURCE.id;
+  const local = active === accessId ? state : workspace.saved.get(accessId);
   const localDrafts = Boolean(local && (isDirtyEdit(local.editingBlock) || Object.values(local.editDrafts).some(isDirtyEdit)));
   const revokeLab = useCallback(() => send({ revokeLab: true }), []);
   const browseLive = useCallback((id: string) => send({ switchTo: id }), []);
@@ -650,6 +677,9 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
     send({ generation, action });
   }, [generation]);
   const selectSource = useCallback((id: string) => {
+    if (isWriting(remote.connection.target.id)) {
+      return;
+    }
     if (isLab(id)
       ? id === remote.connection.target.id && live && remote.connection.snapshot().phase === "ready"
       : snapshot?.sources?.some((item) => item.id === id && canBrowse(item))) {
@@ -786,9 +816,16 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
       const next = await loadDesktopSnapshot();
       if (serial === catalogRequest.current) {
         if (next.personal && JSON.stringify(next.personal) !== JSON.stringify(snapshot?.personal)) {
-          send({ resetLocal: true });
+          send({ resetLocal: LOCAL_SOURCE.id });
+        }
+        if (next.devLocal && JSON.stringify(next.devLocal) !== JSON.stringify(snapshot?.devLocal)) {
+          send({ resetLocal: DEV_LOCAL });
         }
         reconcile(next);
+        if (!snapshot && next.devLocal?.available &&
+            next.sources?.some((item) => item.id === DEV_LOCAL && canBrowse(item))) {
+          send({ switchTo: DEV_LOCAL });
+        }
         setSnapshot(next);
       }
     } catch (refreshError) {
@@ -871,6 +908,8 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
         updateSettings({ launchOnStartup: enabled }),
       setReduceMotion: async (enabled) =>
         updateSettings({ reduceMotion: enabled }),
+      setHideEmptySessions: async (enabled) =>
+        updateSettings({ hideEmptySessions: enabled }),
     }),
     [api, source, selectSource, remote, servers, localDrafts, dispatch, snapshot, resolvedTheme, loading, saving, notice, error, settings, state, t]
   );

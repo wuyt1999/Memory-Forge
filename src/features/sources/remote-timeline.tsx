@@ -202,7 +202,7 @@ export function useTimeline(ready: boolean, windowed: boolean) {
           ...detail,
           commands: {},
           blocks,
-          remoteView: { edge, more, generation },
+          remoteView: { edge, more, generation, packed },
         },
       });
       if (!more) {

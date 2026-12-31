@@ -19,6 +19,7 @@ export type DesktopSettings = {
   reduceMotion: boolean;
   foldCodexReplies: boolean;
   hideUntitledRemote: boolean;
+  hideEmptySessions: boolean;
   claudeHome: string | null;
   codexHome: string | null;
   codexProjectRoot: string | null;
@@ -58,6 +59,7 @@ export interface PersonalStatus {
 
 export type DesktopSnapshot = {
   personal?: PersonalStatus;
+  devLocal?: PersonalStatus;
   sshProfilesUnavailable?: boolean;
   sources?: import("@/features/sources/model").SessionSource[];
   isolated?: boolean;
@@ -149,6 +151,7 @@ export type TimelineBlock = {
 
 export type SessionDetail = {
   remoteView?: {
+    packed: boolean;
     edge: "latest" | "earliest";
     more: boolean;
     generation: number;
@@ -172,6 +175,7 @@ export type SessionListResult = {
   codexMetadata?: Record<string, NativeCodexMetadata>;
   total: number;
   items: Session[];
+  hiddenEmpty?: number;
   searchIndex: {
     supported: boolean;
     running: boolean;
